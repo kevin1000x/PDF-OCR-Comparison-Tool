@@ -1,223 +1,67 @@
-# PDF-OCR-Comparison-Tool
+# PDF OCR Pro · 凭证核查
 
-智能PDF OCR识别与文档比对工具 - 使用DeepSeek-OCR2进行高精度中文文档识别
+把扫描凭证与参照资料放在两个文件夹中，程序为每组凭证查找候选原件、列出金额差异并生成可复核的 Excel 底稿。可在桌面端并排查阅两张原件，并将人工意见写回底稿。适合本地抽凭试用。
 
-[![Python 3.9+](https://img.shields.io/badge/python-3.9+-blue.svg)](https://www.python.org/downloads/)
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
+**文件处理完成只说明程序跑完。金额一致只说明可比较的金额相符。** 机器提示和人工结论分别保留，不能据此认定交易真实、附件完整或审计通过。
 
-## ✨ 功能特点
+## Windows 快速开始
 
-- 🔍 **高精度OCR识别** - 基于DeepSeek-OCR2模型，支持复杂中文文档
-- 🚀 **混合OCR引擎** - RapidOCR快速处理 + DeepSeek精准复核，速度与精度兼得
-- 📄 **可搜索PDF生成** - 将扫描PDF转换为可搜索的PDF（嵌入文本层）
-- 🔗 **智能文档比对** - 自动匹配凭证与参照资料，基于TF-IDF全文相似度
-- 📊 **凭证分组匹配** - 自动识别凭证首页和附件，按组进行匹配
-- 🖥️ **现代化GUI** - 深色侧边栏+白色卡片的SaaS风格界面
-- ⚡ **GPU加速** - 支持CUDA加速，大幅提升处理速度
-- 💾 **缓存机制** - 避免重复处理，支持断点续传
+推荐 64 位 Python 3.11 或 3.12，安装时包含 Tcl/Tk。在项目目录中执行以下命令。
 
-## 🚀 快速开始
+```powershell
+py -3.12 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements-rapid.txt
+.\.venv\Scripts\python.exe ocr_gui_modern.py
+```
 
-### 环境要求
+也可双击 `启动OCR工具.bat`，优先使用项目内的 `.venv`。如果只装了 Python 3.11，将上面的 `-3.12` 替换为 `-3.11`。其他平台可用 `python3 -m venv .venv` 和 `.venv/bin/python`。Linux 桌面需要 Tk、可用的图形显示、中文字体及 OpenCV 系统库。
 
-- Windows 10/11
-- Python 3.9+
-- NVIDIA GPU（推荐RTX 3060以上，12GB显存）
-- [Poppler](https://github.com/oschwartz10612/poppler-windows/releases)（PDF转图像）
+- 默认 `rapid` 通过 RapidOCR 和 ONNX Runtime 在本地 CPU 上识别。该流程使用 PyMuPDF 逐页渲染，无需 Poppler、PyTorch 或 NVIDIA 显卡。
+- 可选 `deepseek`、`hybrid` 需要安装 `requirements.txt` 及相应模型运行环境。混合模式的 OCR 复核阈值控制何时转交 DeepSeek。首次加载模型可能联网并运行模型仓库代码，使用敏感材料前请先审查部署环境。
+- 命令行和桌面端使用相同的核查规则。CPU 模式适合作为首次运行配置。
 
-### 安装步骤
+## 第一次核查
+
+1. **选文件。** 凭证、参照资料放在互不包含的两个目录，每边至少一份 PDF。支持子目录与大小写扩展名。输出位置须在两个输入目录之外。
+2. **开始核查。** 先看成功、失败文件数，再看凭证组统计。任何一页无法识别或文本层无法完整回读时，整份文件列入失败清单，该文件的部分页面不会进入比对。
+3. **处理失败文件。** 部分失败时修复或补齐原件，选择“重试失败文件”。同一窗口中仅复用路径、内容摘要和识别参数都没变的成功结果，所有匹配都会重算。可选择重新核查全部。取消或退出后不保留重试缓存。
+4. **复核原件。** 优先查看差异和字段冲突。支持缩放、翻页、返回原定位页。识别到同一行金额标签与数值且有坐标时，橙框标示 OCR 所在行。翻页仅供查阅，保存的结论仍对应报告记录的原定位页。
+5. **保存底稿。** 填写复核人和结论，可附意见。Ctrl+S 保存，Alt+左/右切换记录。可用“打开已有报告”继续复核。记录有版本冲突、文件被占用时，先保留意见再重新打开。原件缺失、变化或定位页无法显示时，不应确认一致，可标记异常或暂时跳过。
+
+### 命令行
 
 ```bash
-# 1. 克隆仓库
-git clone https://github.com/kevin1000x/PDF-OCR-Comparison-Tool.git
-cd PDF-OCR-Comparison-Tool
-
-# 2. 创建虚拟环境
-conda create -n pdf-ocr python=3.10
-conda activate pdf-ocr
-
-# 3. 安装依赖
-pip install -r requirements.txt
-
-# 4. 安装Poppler（Windows）
-# 下载后解压到 C:\poppler\
+python run_ocr.py "凭证" "参照" "核查结果" --engine rapid --dpi 150
 ```
 
-### 使用方法
+退出码 0 表示文件全部处理成功，2 表示部分失败且生成了可用对比结果，1 表示无法完成核查，130 表示取消。文件全部成功时仍可能存在金额差异。两侧任一侧无 PDF 时不会输出空的成功报告。
 
-#### 方式一：图形界面（推荐）
+### 输出与保存
 
-```bash
-python ocr_gui_modern.py
-```
+| 文件 | 内容 |
+| --- | --- |
+| `对比报告.xlsx` → 对比结果 | 一组一行，双方原件与页码、金额、差额、候选详情、机器提示、人工结论 |
+| 同一工作簿 → 文件清单 | 输入相对路径、状态、成功页数、错误说明、原件路径及成功文件的 SHA-256 |
+| 同一工作簿 → 统计汇总 | 文件与组数分列，处理状态和导出时的机器核查统计 |
+| `凭证_可搜索/`、`参照资料_可搜索/` | 保留相对目录结构，嵌入逐页不可见文字。PDF 搜索定位到页，文字位置不保证与扫描字形重合 |
 
-或双击 `启动OCR工具.bat`
+复用同一输出位置时，已有结果会保留，新结果写入带时间戳的子目录。人工记录只保留在原报告内。复核窗口修改的是当前工作簿，请先关闭 Excel。**工作簿包含原件绝对路径、金额和 OCR 摘录。** 原件、报告、可搜索副本与日志均按敏感资料管理。只打开可信工作簿。摘要可发现原件变动，不能替代签名或防篡改审计日志。
 
-**OCR引擎选择**：
-| 引擎 | 速度 | 精度 | 说明 |
-|------|:----:|:----:|------|
-| hybrid | ⚡中 | ⭐⭐⭐ | RapidOCR+DeepSeek智能切换（推荐）|
-| rapid | ⚡⚡快 | ⭐⭐ | 仅RapidOCR，适合简单文档 |
-| deepseek | 🐢慢 | ⭐⭐⭐⭐ | 仅DeepSeek，最高精度 |
+## 核查规则与边界
 
-#### 方式二：命令行
+- 按凭证首页和后续附件分组，首张凭证之前无法归组的页面单独列出。仅将首页与候选参照页做字段比对。附件、多张发票合计、跨币种和多对多勾稽需要人工判断。
+- 核算单位、凭证日期与凭证号均明确且相同时，优先推荐对应原件，即使正文相似度较低。其他候选使用字符级 TF-IDF，默认最低相似度 60%，最多展示三条。相似度为检索分数，不是置信概率。
+- 仅比较可解析、同口径的元金额，以十进制定点计算 **凭证金额减参照金额**。同时有借贷时先检查平衡。票号、日期、单位在双方有同角色字段时逐项比较。仅一边有编号、存在歧义、置信度低、多个候选接近或同一页被重复引用时，保守转人工复核。明确差异优先展示。
+- 当前仅支持规则可识别的中文标签。手写、倾斜、印章遮挡、混合版式、无标签表格或 OCR 错字都可能漏报。未找到候选不等于缺少原件。
 
-```bash
-# 基本用法
-python run_ocr.py "凭证文件夹" "参照资料文件夹"
+## 测试与其他入口
 
-# 指定输出目录
-python run_ocr.py "凭证文件夹" "参照资料文件夹" "输出目录"
-```
+见 [开发计划与验证方法](docs/VALIDATION.md)，包含可复现的合成凭证基准。测试无需真实账务资料。
 
-#### 方式三：完整功能（高级）
+`ocr_gui.py` 为旧界面。独立的 `main.py` 和 `config.yaml` 仍用于旧版分类和逐页相似度流程，需要完整依赖与 Poppler，其“匹配”只表示文本相似，不提供上述凭证组复核能力。
 
-```bash
-# 构建索引
-python main.py --index-only
+可选 API 还需安装 `requirements-api.txt` 并设置可写的 `OCR_DATA_DIR`（默认 `/data`）。通过 `uvicorn api_server:app --host 127.0.0.1` 启动，接口说明位于 `/docs`。支持 `rapid`、`hybrid`、`deepseek` 与旧别名 `deepseek-ocr2`，不提供 Paddle 后端。任务状态包含 `partial`，有结果时通过 `result_url` 获取底稿和可搜索 PDF 的下载链接。报告路径指向服务端原件，远端客户端不能据此直接复核本地文件。任务状态只在进程内维护，服务未内置身份认证，请勿直接暴露到公网。
 
-# 完整处理
-python main.py
+## 许可
 
-# 指定项目
-python main.py --project "项目名称"
-```
-
-## 📁 项目结构
-
-```
-PDF-OCR-Comparison-Tool/
-├── 核心模块
-│   ├── deepseek_ocr2_engine.py  # DeepSeek-OCR2引擎
-│   ├── ocr_engine.py            # PaddleOCR引擎（备选）
-│   ├── pdf_processor.py         # PDF处理模块
-│   ├── document_classifier.py   # 文档分类器
-│   ├── content_matcher.py       # 内容比对模块
-│   ├── project_detector.py      # 项目检测器
-│   └── ocr_cache.py             # OCR结果缓存
-│
-├── 应用入口
-│   ├── main.py                  # 主程序（完整功能）
-│   ├── run_ocr.py               # 简化版CLI
-│   ├── ocr_gui.py               # 图形界面（标准版）
-│   ├── ocr_gui_modern.py        # 图形界面（现代暗色主题）
-│   └── 启动OCR工具.bat          # Windows快捷启动
-│
-├── 高级功能
-│   ├── batch_processor.py       # 批量处理（多线程预加载）
-│   ├── model_optimizer.py       # 自动参数优化
-│   └── api_server.py            # Web API服务（FastAPI）
-│
-├── 部署配置
-│   ├── Dockerfile               # Docker镜像
-│   ├── docker-compose.yml       # 容器编排
-│   ├── requirements.txt         # Python依赖
-│   └── requirements-api.txt     # API服务依赖
-│
-├── 配置文件
-│   ├── config.yaml              # 主配置文件
-│   └── config.template.yaml     # 配置模板
-│
-├── 工具脚本
-│   ├── test_performance.py      # 性能测试
-│   ├── diagnose_gpu.py          # GPU诊断
-│   └── setup_environment.ps1    # 环境配置脚本
-│
-└── README.md
-```
-
-## ⚙️ 配置说明
-
-编辑 `config.yaml` 自定义设置：
-
-```yaml
-# OCR引擎选择
-ocr:
-  engine: "deepseek-ocr2"  # 或 "paddleocr"
-  use_gpu: true
-
-# 处理参数
-processing:
-  dpi: 150  # 降低DPI可提速（100-200）
-  
-# 匹配阈值
-matching:
-  similarity_threshold: 0.75
-  exact_match_threshold: 0.95
-```
-
-## 📊 输出说明
-
-处理完成后，输出目录结构：
-
-```
-输出目录/
-├── 凭证_可搜索/           # 可搜索的凭证PDF
-│   ├── 文件1.pdf
-│   └── 文件2.pdf
-├── 参照资料_可搜索/       # 可搜索的参照PDF
-│   ├── 资料1.pdf
-│   └── 资料2.pdf
-└── 对比报告.xlsx          # Excel格式对比报告
-```
-
-对比报告包含：
-- 凭证文件名和页码
-- 匹配状态（匹配/部分匹配/未匹配）
-- 匹配的参照文件和页码
-- 相似度百分比
-- 关键词匹配信息
-
-## 🔧 性能优化
-
-### 提高速度
-
-1. **关闭后台程序** - 释放GPU显存
-2. **降低DPI** - 在config.yaml中设置 `dpi: 150`
-3. **使用缓存** - 程序自动缓存已处理的文件
-
-### GPU显存要求
-
-| 配置 | 最低显存 | 推荐显存 |
-|------|---------|---------|
-| DeepSeek-OCR2 | 8GB | 12GB |
-| PaddleOCR | 2GB | 4GB |
-
-## 🐛 常见问题
-
-### Q: 处理速度很慢怎么办？
-A: 
-1. 检查GPU占用：`nvidia-smi`
-2. 关闭后台程序（浏览器、模拟器等）
-3. 降低DPI到150
-
-### Q: 显存不足怎么办？
-A: 
-1. 关闭其他占用GPU的程序
-2. 切换到PaddleOCR引擎
-3. 分批处理大量文件
-
-### Q: 中文识别不准确？
-A: 
-1. 提高DPI到200
-2. 确保扫描件清晰度足够
-3. 检查PDF是否为纯图像格式
-
-## 📝 更新日志
-
-### v1.0.0 (2026-01-30)
-- ✅ 支持DeepSeek-OCR2和PaddleOCR双引擎
-- ✅ 图形化界面
-- ✅ 可搜索PDF生成
-- ✅ 智能文档比对
-- ✅ GPU加速支持
-
-## 📄 许可证
-
-MIT License
-
-## 🙏 致谢
-
-- [DeepSeek-OCR2](https://huggingface.co/deepseek-ai/DeepSeek-OCR-2) - 高精度OCR模型
-- [PaddleOCR](https://github.com/PaddlePaddle/PaddleOCR) - 备选OCR引擎
-- [PyMuPDF](https://pymupdf.readthedocs.io/) - PDF处理库
+项目代码使用 [MIT 许可证](LICENSE)。各依赖、字体与模型适用各自许可，分发前请单独核查。

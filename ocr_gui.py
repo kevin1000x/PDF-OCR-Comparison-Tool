@@ -224,7 +224,7 @@ class OCRApplication:
                 elif msg_type == 'file':
                     self.current_file.set(f"当前文件: {msg['text']}")
                 elif msg_type == 'done':
-                    self._processing_done(msg.get('success', True), msg.get('stats'))
+                    self._processing_done(msg['stats'])
                     
         except queue.Empty:
             pass
@@ -271,13 +271,14 @@ class OCRApplication:
         # 启动处理线程
         self.processing_thread = threading.Thread(
             target=self._run_processing,
+            args=(self.voucher_folder.get(), self.reference_folder.get(), self.output_folder.get()),
             daemon=True
         )
         self.processing_thread.start()
         
         self._log("处理开始...")
     
-    def _run_processing(self):
+    def _run_processing(self, voucher, reference, output):
         """在后台线程中运行处理"""
         try:
             from run_ocr import run_ocr_pipeline_with_callback
@@ -287,53 +288,59 @@ class OCRApplication:
                     raise InterruptedError("用户取消")
                 self.msg_queue.put({'type': msg_type, **kwargs})
             
-            stats = run_ocr_pipeline_with_callback(
-                self.voucher_folder.get(),
-                self.reference_folder.get(),
-                self.output_folder.get(),
-                progress_callback
-            )
-            
-            self.msg_queue.put({'type': 'done', 'success': True, 'stats': stats})
-            
+            stats = run_ocr_pipeline_with_callback(voucher, reference, output, progress_callback)
         except InterruptedError:
-            self.msg_queue.put({'type': 'log', 'text': '处理已取消'})
-            self.msg_queue.put({'type': 'done', 'success': False})
+            stats = {'status': 'cancelled'}
         except Exception as e:
-            self.msg_queue.put({'type': 'log', 'text': f'错误: {e}'})
-            self.msg_queue.put({'type': 'done', 'success': False})
-    
+            stats = {'status': 'failed', 'errors': [str(e)]}
+        self.msg_queue.put({'type': 'done', 'stats': stats})
+
     def _stop_processing(self):
         """停止处理"""
         self.is_running = False
         self.status_text.set("正在停止...")
         self._log("正在停止处理...")
     
-    def _processing_done(self, success, stats=None):
-        """处理完成"""
+    def _processing_done(self, stats):
+        """区分文件处理状态和凭证核查结果。"""
         self.is_running = False
         self.start_button.config(state=tk.NORMAL)
         self.stop_button.config(state=tk.DISABLED)
-        
-        if success and stats:
+        self.current_file.set("")
+        status = stats.get('status')
+        title = {
+            'success': '处理完成', 'partial': '部分文件处理失败',
+            'no_files': '凭证和参照资料各需至少一个 PDF 文件', 'cancelled': '处理已取消',
+        }.get(status, '处理失败')
+        self.status_text.set(title)
+        self._log(title)
+        if status == 'cancelled':
+            return
+
+        lines = [
+            f"文件成功 {stats.get('successful_files', 0)} 个，失败 {stats.get('failed_files', 0)} 个",
+            f"金额一致 {stats.get('matched', 0)} 组，金额差异或字段冲突 {stats.get('conflicts', 0)} 组",
+            f"待复核 {stats.get('pending', 0)} 组，未找到 {stats.get('unmatched', 0)} 组",
+        ]
+        if stats.get('report_path'):
+            lines.append(f"核查报告：{stats['report_path']}")
+        elif stats.get('output_folder'):
+            lines.append(f"输出目录：{stats['output_folder']}")
+        errors = stats.get('errors', [])
+        for line in lines + errors:
+            self._log(line)
+        if errors:
+            lines.append(errors[0])
+            if len(errors) > 1:
+                lines.append("更多异常请查看处理日志。")
+        if status == 'success':
             self.progress_value.set(100)
-            self.status_text.set("✅ 处理完成!")
-            self._log("="*50)
-            self._log(f"凭证文件: {stats.get('voucher_files', 0)} 个 ({stats.get('voucher_pages', 0)} 页)")
-            self._log(f"参照文件: {stats.get('reference_files', 0)} 个 ({stats.get('reference_pages', 0)} 页)")
-            self._log(f"匹配: {stats.get('matched', 0)} / 部分匹配: {stats.get('partial', 0)} / 未匹配: {stats.get('unmatched', 0)}")
-            self._log(f"输出目录: {stats.get('output_folder', '')}")
-            self._log("="*50)
-            
-            messagebox.showinfo("完成", 
-                f"处理完成!\n\n"
-                f"凭证: {stats.get('voucher_files', 0)} 个文件\n"
-                f"参照: {stats.get('reference_files', 0)} 个文件\n\n"
-                f"输出目录:\n{stats.get('output_folder', '')}"
-            )
+            messagebox.showinfo(title, "\n".join(lines))
+        elif status == 'partial':
+            messagebox.showwarning(title, "\n".join(lines))
         else:
-            self.status_text.set("已停止")
-    
+            messagebox.showerror(title, "\n".join(lines))
+
     def _open_output_folder(self):
         """打开输出文件夹"""
         folder = self.output_folder.get()
