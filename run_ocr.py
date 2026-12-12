@@ -115,6 +115,17 @@ def _process_file(path, dest, ocr, options, cache, notify):
     return features, reused, fingerprint
 
 
+def _page_fields(group, result):
+    return {
+        "凭证路径": str(group.file_path), "凭证页码": result.voucher_page,
+        "参照路径": result.target_path, "参照页码": result.target_page or "",
+        "相似度": result.similarity if result.target_path else "",
+        "参照金额": result.reference_amount, "差额": result.difference,
+        "核查状态": result.match_status, "核查说明": result.explanation,
+        "参照金额区域": json.dumps(result.reference_regions),
+    }
+
+
 def _review(vouchers, references, incomplete, notify):
     index = ContentMatcher({})
     index.build_reference_index(references)
@@ -125,25 +136,27 @@ def _review(vouchers, references, incomplete, notify):
         notify("status", text=f"核对凭证组 {i}/{len(groups)}")
         result = matcher.match_group(group)
         if incomplete:
-            result.require_review("输入文件未全部处理，候选或重复引用可能不完整")
+            for candidate in (result, *result.alternatives):
+                candidate.require_review("输入文件未全部处理，候选或重复引用可能不完整")
         results.append(result)
     matcher.flag_reused_pages(results)
     rows = []
     for group, result in zip(groups, results):
         attachment = result.attachment_review
+        primary = _page_fields(group, result)
+        candidates = []
+        if result.alternatives:
+            candidates.append({**primary, "候选顺位": 1})
+            for rank, other in enumerate(result.alternatives, 2):
+                candidates.append({**_page_fields(group, other), "候选顺位": rank})
         rows.append({
-            "凭证文件": result.source_file, "凭证页码": result.voucher_page,
-            "附件页码": result.attachment_pages, "核查状态": result.match_status,
+            **primary, "候选页": candidates, "候选详情": result.match_details,
+            "凭证文件": result.source_file, "参照文件": result.target_file,
+            "附件页码": result.attachment_pages,
             "声明张数": attachment.declared_count if attachment else None,
             "归组页数": result.attachment_count, "附件提示": attachment.reason if attachment else "",
-            "凭证金额": result.source_amount, "参照金额": result.reference_amount,
-            "差额": result.difference, "参照文件": result.target_file,
-            "参照页码": result.target_page or "",
-            "相似度": result.similarity if result.target_path else "",
-            "核查说明": result.explanation, "候选详情": result.match_details,
-            "凭证路径": str(group.file_path), "参照路径": result.target_path,
+            "凭证金额": result.source_amount,
             "凭证金额区域": json.dumps(group.voucher_page.amount_regions),
-            "参照金额区域": json.dumps(result.reference_regions),
         })
     summary = matcher.generate_summary(results)
     return rows, {

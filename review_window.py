@@ -13,7 +13,8 @@ import pymupdf as fitz
 from openpyxl import load_workbook
 from PIL import Image, ImageTk
 
-from review_report import DECISIONS, REVIEW_COLUMNS, SHEET, file_sha256, set_literal
+from review_candidates import load_choices, selected_choice
+from review_report import DECISIONS, REVIEW_COLUMNS, SHEET, append_selection, file_sha256, set_literal
 
 
 def _amount_regions(value):
@@ -76,6 +77,7 @@ class ReviewBook:
                 if cells[self.columns["凭证文件"] - 1].value
             }
             self.hashes = _manifest(book)
+            self.candidates = load_choices(book, self.columns, self.rows)
             self.verified = {}
         finally:
             book.close()
@@ -123,31 +125,70 @@ class ReviewBook:
         finally:
             lock.unlink(missing_ok=True)
 
-    def save(self, row, decision, reviewer, note):
+    def options(self, row):
+        return self.candidates.get(row, [self.rows[row]])
+
+    def selected(self, row):
+        return selected_choice(self.rows[row], self.options(row))
+
+    def other_references(self, row, choice):
+        target = self.options(row)[choice]
+        if not target["参照路径"]:
+            return []
+        others = []
+        for n in self.rows:
+            if n != row:
+                item = self.options(n)[self.selected(n)]
+                if (item["参照路径"], item["参照页码"]) == (target["参照路径"], target["参照页码"]):
+                    others.append(n)
+        return others
+
+    def save(self, row, decision, reviewer, note, choice=None, reason=""):
         if row not in self.rows or decision not in DECISIONS or not reviewer.strip():
             raise ValueError("请选择复核结论并填写复核人。")
         self._check_version()
+        options = self.options(row)
+        previous = self.selected(row)
+        if choice is None:
+            choice = previous
+        if type(choice) is not int or not 0 <= choice < len(options):
+            raise ValueError("请选择该笔凭证列出的候选页。")
+        changed = choice != previous
+        if changed and not reason.strip():
+            raise ValueError("改选参照页时请填写理由。")
+        source, target = self.rows[row], options[choice]
         values = {
             "复核结论": decision,
             "复核人": reviewer.strip(),
             "复核意见": note,
             "复核时间": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         }
+        if len(options) > 1:
+            values.update(复核参照路径=target["参照路径"], 复核参照页码=target["参照页码"],
+                          复核参照金额=target["参照金额"], 复核差额=target["差额"])
+        if changed:
+            values.update(改选理由=reason.strip(), 改选人=values["复核人"], 改选时间=values["复核时间"])
         # Stage a fresh copy so a failed write cannot leak into a later save.
         book = load_workbook(BytesIO(self.snapshot))
         tmp = None
         try:
+            if changed:
+                append_selection(book, {
+                    "凭证路径": source["凭证路径"], "凭证页码": source["凭证页码"],
+                    "原推荐路径": source["参照路径"], "原推荐页码": source["参照页码"],
+                    "改选前路径": options[previous]["参照路径"], "改选前页码": options[previous]["参照页码"],
+                    **values,
+                })
             for name, value in values.items():
                 set_literal(book[SHEET].cell(row, self.columns[name]), value)
             with tempfile.NamedTemporaryFile(dir=self.path.parent, delete=False) as stream:
                 tmp = Path(stream.name)
                 book.save(stream)
             updated = tmp.read_bytes()
-            if decision == "确认一致":
-                # Also enforce the exact report page for older, unhashed workbooks.
-                for side in ("凭证", "参照"):
-                    pdf = self.verify(self.rows[row][side + "路径"], refresh=True)
-                    render_page(pdf, self.rows[row][side + "页码"], 128)
+            if changed or decision == "确认一致":
+                for record, side in ((source, "凭证"), (target, "参照")):
+                    pdf = self.verify(record[side + "路径"], refresh=True)
+                    render_page(pdf, record[side + "页码"], 128)
             self._publish(tmp)
             self.snapshot = updated
             self.rows[row].update(values)
@@ -262,7 +303,8 @@ class EvidencePane(tk.Frame):
             return
         c.delete("all")
         self.photo = None
-        self.label.configure(text=self.title)
+        browsing = f"    正在浏览 P{self.number}，未更改定位页" if self.number != self.original else ""
+        self.label.configure(text=self.title + browsing)
         count = 0
         try:
             path = self.master.report.verify(self.path)
@@ -307,7 +349,7 @@ class ReviewWindow(tk.Toplevel):
         self.minsize(880, 580)
         self.configure(bg=BG, padx=16, pady=12)
         self.columnconfigure((0, 1), weight=1, uniform="sides")
-        self.rowconfigure(3, weight=1)
+        self.rowconfigure(4, weight=1)
 
         nav = tk.Frame(self, bg=BG)
         nav.grid(row=0, column=0, columnspan=2, sticky="ew")
@@ -320,10 +362,19 @@ class ReviewWindow(tk.Toplevel):
         self.forward = ttk.Button(nav, text="下一笔", command=lambda: self.go(self.index + 1))
         self.forward.pack(side="left", padx=(6, 0))
 
-        self.summary = tk.Label(self, anchor="w", font=("", 12, "bold"), bg=BG)
+        self.summary = tk.Label(self, anchor="w", font=("", 12, "bold"), bg=BG, width=1)
         self.summary.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(10, 4))
+        self.chooser = tk.Frame(self, bg=BG)
+        self.chooser.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(2, 6))
+        tk.Label(self.chooser, text="复核参照", fg=INK, bg=BG).pack(side="left")
+        self.choice = ttk.Combobox(self.chooser, state="readonly", width=40)
+        self.choice.pack(side="left", expand=True, fill="x", padx=(6, 16))
+        self.choice.bind("<<ComboboxSelected>>", self.change_choice)
+        tk.Label(self.chooser, text="改选理由", fg=INK, bg=BG).pack(side="left")
+        self.reason = ttk.Entry(self.chooser)
+        self.reason.pack(side="left", expand=True, fill="x", padx=(6, 0))
         details = tk.Frame(self, bg=BG)
-        details.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(0, 8))
+        details.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(0, 8))
         self.details = tk.Text(details, width=1, height=3, wrap="char", bg=BG, fg=MUTED,
                                relief="flat", font="TkDefaultFont", highlightthickness=0)
         self.details.pack(side="left", fill="x", expand=True)
@@ -331,12 +382,12 @@ class ReviewWindow(tk.Toplevel):
         scroll.pack(side="right", fill="y")
         self.details.configure(yscrollcommand=scroll.set)
         self.source = EvidencePane(self, "凭证原件")
-        self.source.grid(row=3, column=0, sticky="nsew", padx=(0, 6))
+        self.source.grid(row=4, column=0, sticky="nsew", padx=(0, 6))
         self.reference = EvidencePane(self, "参照原件")
-        self.reference.grid(row=3, column=1, sticky="nsew", padx=(6, 0))
+        self.reference.grid(row=4, column=1, sticky="nsew", padx=(6, 0))
 
         bar = tk.Frame(self, bg=BG)
-        bar.grid(row=4, column=0, columnspan=2, sticky="ew", pady=(12, 8))
+        bar.grid(row=5, column=0, columnspan=2, sticky="ew", pady=(12, 8))
         self.decision = ttk.Combobox(bar, state="readonly", values=DECISIONS, width=10)
         self.reviewer = ttk.Entry(bar, width=14)
         self.note = ttk.Entry(bar)
@@ -345,8 +396,8 @@ class ReviewWindow(tk.Toplevel):
             widget.pack(side="left", fill="x", expand=widget is self.note, padx=(4, 10))
         tk.Button(bar, text="保存复核", command=self.save, fg="white", bg=TEAL, padx=14,
                   activebackground=INK, activeforeground="white", relief="flat").pack(side="right")
-        self.feedback = tk.Label(self, anchor="w", fg=MUTED, bg=BG)
-        self.feedback.grid(row=5, column=0, columnspan=2, sticky="ew")
+        self.feedback = tk.Label(self, anchor="w", fg=MUTED, bg=BG, width=1)
+        self.feedback.grid(row=6, column=0, columnspan=2, sticky="ew")
         self.bind("<Control-s>", lambda _: self.save())
         self.bind("<Alt-Left>", lambda _: self.go(self.index - 1))
         self.bind("<Alt-Right>", lambda _: self.go(self.index + 1))
@@ -359,52 +410,109 @@ class ReviewWindow(tk.Toplevel):
         for n in self.keys:
             row = self.report.rows[n]
             decision = row["复核结论"] or "未复核"
-            choices.append(f"第 {n} 行　{row['核查状态']}　{decision}　{row['凭证文件']}  P{row['凭证页码']}")
+            selected = self.report.selected(n)
+            changed = f" · 采用候选 {selected+1}" if selected else ""
+            choices.append(f"第 {n} 行　机器提示 {row['核查状态']}　{decision}{changed}　{row['凭证文件']}  P{row['凭证页码']}")
         self.queue.configure(values=choices)
         self.queue.current(self.index)
 
     def show_row(self):
-        row = self.report.rows[self.keys[self.index]]
+        self.loaded_pair = None
+        key = self.keys[self.index]
+        row = self.report.rows[key]
         self.queue.current(self.index)
         self.back.configure(state="normal" if self.index else "disabled")
         self.forward.configure(state="normal" if self.index + 1 < len(self.keys) else "disabled")
-        status = row["核查状态"]
+        options = self.report.options(key)
+        if len(options) > 1:
+            labels = []
+            for i, item in enumerate(options):
+                rank = "原推荐" if i == 0 else f"候选 {i+1}"
+                path = Path(item["参照路径"])
+                labels.append(f"{rank}   P{item['参照页码']}   {item['相似度']:.1%}   {path.parent.name}/{path.name}")
+            self.choice.configure(values=labels)
+            self.chooser.grid()
+        else:
+            self.choice.configure(values=["原推荐"])
+            self.chooser.grid_remove()
+        self.source.load(row["凭证路径"], row["凭证文件"], row["凭证页码"], row.get("凭证金额区域"))
+        self.show_choice(self.report.selected(key))
+        self.saved = self.draft()
+
+    def change_choice(self, event):
+        index = self.choice.current()
+        if index == self.displayed:
+            return
+        if self.draft() != self.preview_start and not messagebox.askyesno(
+            "切换参照", "切换会放弃当前候选上未保存的填写内容。继续切换？", parent=self
+        ):
+            self.choice.current(self.displayed)
+            return
+        self.show_choice(index)
+
+    def show_choice(self, index):
+        self.loaded_pair = None
+        key = self.keys[self.index]
+        row = self.report.rows[key]
+        target = self.report.options(key)[index]
+        changed = index != self.report.selected(key)
+        self.displayed = index
+        self.choice.current(index)
+        status = target["核查状态"]
+        marker = "改选预览 · " if changed else ("已改选 · " if index else "")
         self.summary.configure(
-            text=f"{status}     凭证 {_money(row['凭证金额'])}     参照 {_money(row['参照金额'])}"
-                 f"     差额（凭证 − 参照） {_money(row['差额'])}",
+            text=f"{marker}{status}     凭证 {_money(row['凭证金额'])}     参照 {_money(target['参照金额'])}"
+                 f"     差额（凭证 − 参照） {_money(target['差额'])}",
             fg=RUST if status in ("金额差异", "字段冲突") else INK)
         self.details.configure(state="normal")
         self.details.delete("1.0", "end")
+        others = self.report.other_references(key, index)
+        if others:
+            lines = "、".join(map(str, others[:5])) + (" 等" if len(others) > 5 else "")
+            self.details.insert("end", f"请核实重复引用。对比结果第 {lines} 行也指向此页。\n")
         self.details.insert(
-            "end", f"{row['核查说明'] or ''}\n附件页  {row['附件页码'] or '无'}"
+            "end", f"{target['核查说明'] or ''}\n参照路径  {target['参照路径'] or '无'}  P{target['参照页码'] or '—'}"
+                   f"\n附件页  {row['附件页码'] or '无'}"
                    f"     候选  {row['候选详情'] or '无'}\n凭证路径  {row['凭证路径'] or '无'}"
         )
         self.details.yview_moveto(0)
         self.details.configure(state="disabled")
-        self.source.load(row["凭证路径"], row["凭证文件"], row["凭证页码"], row.get("凭证金额区域"))
-        self.reference.load(row["参照路径"], row["参照文件"], row["参照页码"], row.get("参照金额区域"))
-        self.decision.set(row["复核结论"] or "")
-        for field, column in ((self.reviewer, "复核人"), (self.note, "复核意见")):
+        self.reference.load(target["参照路径"], target["参照文件"], target["参照页码"], target.get("参照金额区域"))
+        # A previous signature is never a draft for a different reference.
+        self.decision.set("" if changed else row["复核结论"] or "")
+        self.reason.configure(state="normal")
+        for field, column in ((self.reviewer, "复核人"), (self.note, "复核意见"), (self.reason, "改选理由")):
             field.delete(0, "end")
-            field.insert(0, row[column] or "")
-        self.saved = self.draft()
-        self.feedback.configure(text=f"{self.index+1} / {len(self.keys)}     翻页仅供查阅，复核结论对应原定位页。"
-                                     f"     Alt + ← / → 切换凭证     Ctrl + S 保存     {row['复核时间'] or ''}")
+            if not changed:
+                field.insert(0, row.get(column) or "")
+        if not changed:
+            self.reason.configure(state="disabled")
+        self.preview_start = self.draft()
+        hint = ("请填写改选理由、复核人和结论。保存后保留原推荐并追加改选记录。" if changed else
+                f"翻页仅供查阅。Alt + ← / → 切换凭证，Ctrl + S 保存。    {row['复核时间'] or ''}")
+        self.feedback.configure(text=f"{self.index+1} / {len(self.keys)}     {hint}")
+        self.loaded_pair = (key, index)
 
     def draft(self):
-        return self.decision.get(), self.reviewer.get(), self.note.get()
+        return self.decision.get(), self.reviewer.get(), self.note.get(), self.displayed, self.reason.get()
 
     def save(self):
+        key = self.keys[self.index]
         try:
-            self.report.save(self.keys[self.index], *self.draft())
+            if self.loaded_pair != (key, self.choice.current()):
+                raise ValueError("当前凭证或候选页未完整加载，请重新打开底稿。")
+            if self.decision.get() == "确认一致" or self.displayed != self.report.selected(key):
+                if any(pane.number != pane.original for pane in (self.source, self.reference)):
+                    raise ValueError("当前浏览页不是定位页。请先点“定位原页”，如需改选请使用“复核参照”。")
+            self.report.save(key, *self.draft())
         except Exception as error:
             self.source.draw()
             self.reference.draw()
             messagebox.showerror("复核意见未保存", str(error), parent=self)
             return False
-        self.saved = self.draft()
         self.refresh_queue()
-        self.feedback.configure(text=f"复核意见已保存到 {self.report.path.name} 的第 {self.keys[self.index]} 行。")
+        self.show_row()
+        self.feedback.configure(text=f"复核意见已保存到 {self.report.path.name} 的第 {key} 行。")
         return True
 
     def can_leave(self):

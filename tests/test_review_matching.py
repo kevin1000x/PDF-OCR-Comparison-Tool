@@ -1,6 +1,8 @@
+import json
 import unittest
 
 from content_matcher import ContentMatcher, PageFeatures, VoucherGroupMatcher
+from run_ocr import _review
 from voucher_grouper import VoucherGrouper, VoucherGroup
 
 
@@ -106,6 +108,60 @@ class ReviewMatchingTests(unittest.TestCase):
     def test_no_candidate(self):
         result = self.match(VoucherGroup(page(12890)), PageFeatures("x", 1, "采购合同", ""))
         self.assertEqual(result.match_status, "未找到")
+
+    def test_structured_candidates_use_each_pages_evidence_and_final_machine_hint(self):
+        source = page(12890, "/凭证/甲.pdf", 2, "附单据数：1张")
+        best = page(12890, "/参照/甲； P8 (0.25%).pdf")
+        other = page(12800, best.file_path, 5)
+        other.amount_regions = [[.1, .2, .6, .4]]
+        other.confidence = .7
+        conflict = page(12890, "/参照/乙.pdf", 7)
+        conflict.text = conflict.text.replace("0038", "0039")
+        rows, summary = _review([source], [best, other, conflict], True, lambda *a, **k: None)
+        row, = rows
+        first, second, third = row["候选页"]
+        self.assertEqual((summary["pending"], summary["conflicts"]), (1, 0))
+        shared = ("凭证路径", "凭证页码", "参照路径", "参照页码", "相似度",
+                  "参照金额", "差额", "核查状态", "核查说明", "参照金额区域")
+        self.assertEqual(first, {key: row[key] for key in shared} | {"候选顺位": 1})
+        for rank, (candidate, ref) in enumerate(zip(row["候选页"], (best, other, conflict)), 1):
+            self.assertEqual(candidate.keys(), first.keys())
+            self.assertEqual(candidate["候选顺位"], rank)
+            self.assertEqual((candidate["凭证路径"], candidate["凭证页码"]), (source.file_path, 2))
+            self.assertEqual((candidate["参照路径"], candidate["参照页码"]), (ref.file_path, ref.page_num))
+            self.assertEqual(json.loads(candidate["参照金额区域"]), ref.amount_regions)
+            self.assertIn("未归组到附件页", candidate["核查说明"])
+            self.assertIn("输入文件未全部处理", candidate["核查说明"])
+            self.assertIn(f"{ref.file_path} P{ref.page_num} ({candidate['相似度']:.2%})", row["候选详情"])
+        self.assertEqual((second["核查状态"], second["参照金额"], second["差额"]),
+                         ("金额差异", "12800.00", "+90.00"))
+        self.assertIn("置信度", second["核查说明"])
+        self.assertEqual((third["核查状态"], third["差额"]), ("字段冲突", "0.00"))
+        self.assertIn("0039", third["核查说明"])
+        self.assertNotIn("置信度", third["核查说明"])
+
+    def test_equal_alternatives_are_never_automatically_accepted(self):
+        source = page(100, "凭证.pdf")
+        refs = [page(100, "参照.pdf", i) for i in range(1, 5)]
+        for count in (0, 1, 2, 4):
+            with self.subTest(count=count):
+                rows, _ = _review([source], refs[:count], False, lambda *a, **k: None)
+                choices = rows[0]["候选页"]
+                self.assertEqual(len(choices), min(3, count) if count > 1 else 0)
+                for item in choices[1:]:
+                    self.assertEqual(item["核查状态"], "待复核")
+                    self.assertIn("备选", item["核查说明"])
+
+    def test_candidates_warn_about_other_groups_without_counting_alternatives_as_matches(self):
+        sources = [page(12890, "甲.pdf"), page(12890, "乙.pdf"), page(12800, "丙.pdf")]
+        refs = [page(12890, "参照.pdf", 1), page(12800, "参照.pdf", 2)]
+        rows, _ = _review(sources, refs, False, lambda *a, **k: None)
+        for row in rows:
+            first, other = row["候选页"]
+            self.assertEqual(first["核查说明"], row["核查说明"])
+            self.assertEqual("多组凭证引用" in first["核查说明"], first["参照页码"] == 1)
+            self.assertIn("其他凭证组的首选", other["核查说明"])
+            self.assertEqual(other["核查状态"], "金额差异")
 
     def test_unassigned_pages_not_dropped_or_marked_equal(self):
         cover = PageFeatures("原凭证.pdf", 1, "封面 价税合计（小写）：800.00", "", confidence=.99)

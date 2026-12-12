@@ -19,6 +19,13 @@ REVIEW_COLUMNS = (
     '复核结论', '复核人', '复核意见', '复核时间',
 )
 REGION_COLUMNS = ('凭证金额区域', '参照金额区域')
+SELECTION_COLUMNS = ('复核参照路径', '复核参照页码', '复核参照金额', '复核差额',
+                     '改选理由', '改选人', '改选时间')
+CANDIDATE_COLUMNS = ('凭证路径', '凭证页码', '候选顺位', '参照路径', '参照页码', '相似度',
+                     '参照金额', '差额', '核查状态', '核查说明', '参照金额区域')
+HISTORY_COLUMNS = ('凭证路径', '凭证页码', '原推荐路径', '原推荐页码',
+                   '改选前路径', '改选前页码') + SELECTION_COLUMNS + ('复核结论', '复核意见')
+_SELECTION_WIDTHS = (48, 16, 20, 20, 42, 16, 24)
 FILE_COLUMNS = ('类型', '相对路径', '状态', '页数', '说明', '原件路径', '原件SHA256')
 ATTACHMENT_COLUMNS = ('凭证文件', '凭证页码', '声明张数', '归组页数', '附件页码',
                       '附件提示', '核查状态', '凭证路径')
@@ -69,20 +76,23 @@ def _table(ws, columns, widths, rows, freeze='B2'):
     for col, (title, width) in enumerate(zip(columns, widths), 1):
         ws.column_dimensions[get_column_letter(col)].width = width
         head = ws.cell(1, col, title)
-        head.fill = _fill('006B61' if title in REVIEW_COLUMNS[-4:] else '173A52')
+        head.fill = _fill('006B61' if title in REVIEW_COLUMNS[-4:] + SELECTION_COLUMNS else '173A52')
         head.font, head.alignment = _HEADER, _WRAP
+    _write_rows(ws, columns, rows, 2)
 
-    for i, row in enumerate(rows, 2):
+
+def _write_rows(ws, columns, rows, start):
+    for i, row in enumerate(rows, start):
         ws.row_dimensions[i].height = 46
         shade = _fill('EFF5F8' if i % 2 else 'FFFFFF')
         for j, key in enumerate(columns, 1):
             cell = ws.cell(i, j)
             value = row.get(key)
-            if key in ('凭证金额', '参照金额', '差额'):
+            if key in ('凭证金额', '参照金额', '差额', '复核参照金额', '复核差额'):
                 # Excel 仅保留 15 位有效数字，更长的金额保留原始字符串。
                 if isinstance(value, str) and re.fullmatch(r'[+-]?[0-9]{1,13}\.[0-9]{2}', value):
                     value = float(value)
-                cell.number_format = ('+#,##0.00;-#,##0.00;0.00' if key == '差额'
+                cell.number_format = ('+#,##0.00;-#,##0.00;0.00' if key.endswith('差额')
                                       else '#,##0.00')
             elif key == '相似度':
                 cell.number_format = '0.00%'
@@ -90,6 +100,19 @@ def _table(ws, columns, widths, rows, freeze='B2'):
             cell.font, cell.fill = _TEXT, shade
             cell.alignment = _NUMBER if isinstance(value, (float, int)) else _WRAP
     ws.auto_filter.ref = ws.dimensions
+
+
+def append_selection(book: Workbook, record: dict) -> None:
+    """在待保存的工作簿中追加一次改选，保留原推荐和历次人工选择。"""
+    if '改选记录' not in book:
+        history = book.create_sheet('改选记录')
+        widths = (48, 14, 48, 16, 48, 16) + _SELECTION_WIDTHS + (17, 42)
+        _table(history, HISTORY_COLUMNS, widths, [record], 'C2')
+        return
+    history = book['改选记录']
+    if tuple(cell.value for cell in history[1]) != HISTORY_COLUMNS:
+        raise ValueError('改选记录表头已变更，无法追加改选记录。')
+    _write_rows(history, HISTORY_COLUMNS, [record], history.max_row + 1)
 
 
 def _colors(ws, column, labels):
@@ -133,9 +156,17 @@ def write_report(path: Path, rows: list[dict], files: list[dict], stats: dict) -
     wb = Workbook()
     review = wb.active
     review.title = SHEET
-    _table(review, REVIEW_COLUMNS + REGION_COLUMNS,
-           (28, 14, 16, 16, 20, 20, 20, 28, 14, 14, 55, 46, 45, 45, 17, 17, 42, 24, 24, 24),
-           rows, 'C2')
+    candidates = []
+    for row in rows:
+        pages = row.get('候选页') or ()
+        if len(pages) > 1:
+            candidates.extend(pages)
+    columns = REVIEW_COLUMNS + REGION_COLUMNS
+    widths = (28, 14, 16, 16, 20, 20, 20, 28, 14, 14, 55, 46, 45, 45, 17, 17, 42, 24, 24, 24)
+    if candidates:
+        columns += SELECTION_COLUMNS
+        widths += _SELECTION_WIDTHS
+    _table(review, columns, widths, rows, 'C2')
     # 可选的 OCR 坐标仅供桌面端绘制，随整行排序，不参与人工填写。
     for column in ('S', 'T'):
         review.column_dimensions[column].hidden = True
@@ -150,6 +181,12 @@ def write_report(path: Path, rows: list[dict], files: list[dict], stats: dict) -
                           '待复核': caution, '金额一致': good})
     _colors(review, 'O', dict(zip(DECISIONS, (good, danger, caution))))
 
+    if candidates:
+        choices_sheet = wb.create_sheet('候选页')
+        _table(choices_sheet, CANDIDATE_COLUMNS, (48, 14, 14, 48, 14, 14, 20, 20, 16, 55, 24),
+               candidates, 'C2')
+        choices_sheet.column_dimensions['K'].hidden = True
+        _colors(choices_sheet, 'I', {'金额差异': danger, '字段冲突': danger, '待复核': caution})
     manifest = wb.create_sheet('文件清单')
     _table(manifest, FILE_COLUMNS, (14, 38, 16, 12, 60, 54, 70), files, 'C2')
     _colors(manifest, 'C', {'成功': good, '失败': danger, '跳过': caution})

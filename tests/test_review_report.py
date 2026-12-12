@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 from openpyxl import Workbook, load_workbook
 
+import review_report
 from review_report import DECISIONS, REGION_COLUMNS, REVIEW_COLUMNS, set_literal, write_report
 
 
@@ -57,6 +58,67 @@ class ReviewReportTest(unittest.TestCase):
         self.assertEqual(summary['成功文件数'], 2)
         self.assertEqual(summary['失败文件数'], 1)
         self.assertEqual(summary['凭证组数'], 1)
+
+    def test_candidate_sheet_preserves_ranking_and_original_recommendation(self):
+        first = dict(self.row, 候选顺位=1)
+        second = dict(self.row, 候选顺位=2, 参照路径='/另一册/原凭证.pdf', 参照页码=8,
+                      相似度=.75, 参照金额='123456789012345.67', 差额='-0.01',
+                      核查说明='=1+2', 参照金额区域='[[0,0,1,1]]')
+        write_report(self.path, [dict(self.row, 候选页=[first, second]),
+                                 dict(self.row, 凭证页码=2, 候选页=[])], [], self.stats)
+        wb = self.read()
+        sheet = wb['对比结果']
+        self.assertEqual(tuple(c.value for c in sheet[1]),
+                         REVIEW_COLUMNS + REGION_COLUMNS + review_report.SELECTION_COLUMNS)
+        self.assertEqual(sheet['N2'].value, first['参照路径'])
+        self.assertEqual(sheet['I2'].value, 5)
+        self.assertTrue(sheet.column_dimensions['T'].hidden)
+        self.assertFalse(sheet.column_dimensions['U'].hidden)
+        self.assertEqual([cell.value for cell in sheet[2][20:]], [None] * 7)
+        self.assertEqual(sheet.auto_filter.ref, 'A1:AA3')
+        self.assertNotIn('改选记录', wb.sheetnames)
+        candidates = wb['候选页']
+        self.assertEqual(tuple(c.value for c in candidates[1]), review_report.CANDIDATE_COLUMNS)
+        self.assertEqual(candidates.max_row, 3)
+        self.assertEqual([c.value for c in candidates[2]][2:8],
+                         [1, first['参照路径'], 5, .975, 12800, 90])
+        self.assertEqual([c.value for c in candidates[3]][2:8],
+                         [2, second['参照路径'], 8, .75, '123456789012345.67', -.01])
+        self.assertEqual(candidates['J3'].data_type, 's')
+        self.assertTrue(candidates.column_dimensions['K'].hidden)
+        self.assertEqual(candidates['K3'].value, second['参照金额区域'])
+
+    def test_selection_history_survives_reopen_and_rejects_a_damaged_header(self):
+        write_report(self.path, [self.row], [], self.stats)
+        book = self.read()
+        record = {
+            '凭证路径': self.row['凭证路径'], '凭证页码': 1,
+            '原推荐路径': self.row['参照路径'], '原推荐页码': 5,
+            '改选前路径': self.row['参照路径'], '改选前页码': 5,
+            '复核参照路径': '/另一册/原凭证.pdf', '复核参照页码': 2,
+            '复核参照金额': '123456789012345.67', '复核差额': '-0.01',
+            '改选理由': '=1+2', '改选人': '#N/A', '改选时间': '2026-01-02 12:00:00',
+            '复核结论': '标记异常', '复核意见': '=A2',
+        }
+        review_report.append_selection(book, record)
+        book.save(self.path)
+        reopened = self.read()
+        history = reopened['改选记录']
+        original = list(history.values)
+        self.assertEqual(original[0], review_report.HISTORY_COLUMNS)
+        self.assertEqual(original[1][8:12], ('123456789012345.67', -.01, '=1+2', '#N/A'))
+        self.assertTrue(all(history[cell].data_type == 's' for cell in ('K2', 'L2', 'O2')))
+        review_report.append_selection(reopened, dict(
+            record, 改选前路径=record['复核参照路径'], 改选前页码=2,
+            复核参照路径=record['原推荐路径'], 复核参照页码=5,
+            复核参照金额='12800.00', 复核差额='+90.00', 改选理由='查证后恢复'))
+        self.assertEqual(list(history.values)[:2], original)
+        self.assertEqual(history['J3'].value, 90)
+        self.assertEqual(history.auto_filter.ref, 'A1:O3')
+        history['A1'] = '未知字段'
+        with self.assertRaises(ValueError):
+            review_report.append_selection(reopened, record)
+        self.assertEqual(history.max_row, 3)
 
     def test_untrusted_text_remains_literal_after_reopen(self):
         formula = '=HYPERLINK("https://example.invalid/","点击")'

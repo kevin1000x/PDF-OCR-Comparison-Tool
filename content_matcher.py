@@ -609,6 +609,7 @@ class VoucherGroupMatchResult:
     explanation: str = ""
     reference_regions: list = field(default_factory=list)
     attachment_review: Optional[AttachmentReview] = None
+    alternatives: List['VoucherGroupMatchResult'] = field(default_factory=list)
 
     def require_review(self, reason: str, *, first=False):
         # 明确的冲突仍需优先展示，不能被较低优先级的待复核提示覆盖。
@@ -648,6 +649,18 @@ class VoucherGroupMatcher:
         source = voucher_group.voucher_page
         preferred = self.by_identity.get(voucher_identity(source.text), ())
         matches = self._candidates(source, preferred)
+        result = self._compare_page(voucher_group, matches, preferred, 0)
+        result.alternatives = [
+            self._compare_page(voucher_group, matches, preferred, i) for i in range(1, len(matches))
+        ]
+        result.match_details = "；".join(
+            f"{p.file_path} P{p.page_num} ({min(1.0, sim):.2%})" for p, sim in matches
+        )
+        return result
+
+    def _compare_page(self, voucher_group, matches, preferred, index):
+        """仅首选进入机器统计。备选页独立核对，不沿用首选的金额或定位框。"""
+        source = voucher_group.voucher_page
         result = VoucherGroupMatchResult(
             source_file=Path(source.file_path).name,
             voucher_page=source.page_num,
@@ -660,32 +673,30 @@ class VoucherGroupMatcher:
             result.explanation = "未检索到相似度达到候选阈值的参照页，请人工查找"
             result.source_amount = compare_fields(source.text, "").source_amount
         else:
-            best, score = matches[0]
-            fields = compare_fields(source.text, best.text)
+            target, score = matches[index]
+            fields = compare_fields(source.text, target.text)
             result.match_status = fields.status
-            result.target_path = best.file_path
-            result.reference_regions = best.amount_regions
-            result.target_file = Path(best.file_path).name
-            result.target_page = best.page_num
-            result.target_pages = f"P{best.page_num}"
+            result.target_path = target.file_path
+            result.reference_regions = target.amount_regions
+            result.target_file = Path(target.file_path).name
+            result.target_page = target.page_num
+            result.target_pages = f"P{target.page_num}"
             result.similarity = min(1.0, score)
-            result.match_details = "；".join(
-                f"{p.file_path} P{p.page_num} ({min(1.0, sim):.2%})"
-                for p, sim in matches[:3]
-            )
             result.source_amount = fields.source_amount
             result.reference_amount = fields.reference_amount
             result.difference = fields.difference
             result.explanation = fields.details
-            if preferred:
+            if index:
+                result.require_review("备选参照页，请人工核实对应关系")
+            elif preferred:
                 result.explanation += "；按相同核算单位、日期和凭证号优先列示"
                 if len(preferred) > 1:
                     result.require_review("同一单位日期和凭证号存在多个参照页")
-            if any(p.confidence is None or not .85 <= p.confidence <= 1 for p in (source, best)):
+            if any(p.confidence is None or not .85 <= p.confidence <= 1 for p in (source, target)):
                 result.require_review("OCR 置信度较低或未知，请核对原件")
             if score < self.content_matcher.exact_threshold:
                 result.require_review("候选文本相似度偏低，请核实是否同一笔")
-            if len(matches) > 1 and score - matches[1][1] < 0.03:
+            if index == 0 and len(matches) > 1 and score - matches[1][1] < 0.03:
                 result.require_review("多个候选相近，请确认对应关系")
         if not voucher_group.header_detected:
             result.require_review("未识别出凭证首页，已单独列示")
@@ -708,6 +719,9 @@ class VoucherGroupMatcher:
         for result in results:
             if counts[result.target_path, result.target_page] > 1:
                 result.require_review("同一参照页被多组凭证引用")
+            for other in result.alternatives:
+                if counts[other.target_path, other.target_page]:
+                    other.require_review("该备选页也是其他凭证组的首选，请核实是否重复引用")
 
     @staticmethod
     def generate_summary(results: List[VoucherGroupMatchResult]) -> dict:
