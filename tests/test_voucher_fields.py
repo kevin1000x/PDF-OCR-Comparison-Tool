@@ -1,6 +1,6 @@
 import unittest
 
-from voucher_fields import compare_fields
+from voucher_fields import compare_fields, voucher_identity
 
 
 def voucher(debit, credit=None):
@@ -108,6 +108,78 @@ class FieldComparisonTests(unittest.TestCase):
         result = compare_fields("价税合计（大写）：壹佰元整（小写）￥100.00",
                                 "价税合计（小写）￥101.00")
         self.assertEqual(result.status, "金额差异")
+
+    def test_uppercase_cross_check_preserves_exact_yuan_and_fen(self):
+        for upper, amount in (
+            ("零元整", "0.00"), ("人民币壹佰元正", "100.00"), ("零元伍分", "0.05"),
+            ("壹佰圆伍角整", "100.50"), ("壹佰元零壹分", "100.01"),
+            ("壹万贰仟捌佰玖拾元伍角陆分", "12,890.56"),
+            ("壹亿零壹万零壹元整", "100010001.00"), ("负壹拾元贰角", "-10.20"),
+        ):
+            with self.subTest(upper=upper):
+                text = f"价税合计（大写）：{upper}\n（小写）￥{amount}"
+                result = compare_fields(text, f"价税合计：{amount}")
+                self.assertEqual((result.status, result.difference), ("金额一致", "0.00"))
+
+    def test_contradictory_capitals_on_either_page_cannot_be_agreement(self):
+        wrong = "价税合计（大写）壹仟元整（小写）￥100.00"
+        right = "价税合计（大写）壹佰元整（小写）￥100.00"
+        for left, right_page, sides in ((wrong, right, ["待核"]), (right, wrong, ["参照"]),
+                                        (wrong, wrong, ["待核", "参照"])):
+            with self.subTest(sides=sides):
+                result = compare_fields(left, right_page)
+                self.assertEqual((result.status, result.difference), ("字段冲突", "0.00"))
+                for side in sides:
+                    self.assertIn(side + "页价税合计大小写金额不一致", result.details)
+                self.assertIn("壹仟元整", result.details)
+                self.assertIn("1000.00", result.details)
+                self.assertEqual((result.source_amount, result.reference_amount), ("100.00", "100.00"))
+
+    def test_uppercase_conflict_and_numeric_difference_are_both_visible(self):
+        wrong = "价税合计（大 写）壹 佰 元 零 壹 分\n（小 写）￥１９０．００"
+        result = compare_fields(wrong, "价税合计：100.00")
+        self.assertEqual((result.status, result.difference), ("金额差异", "+90.00"))
+        self.assertIn("大小写金额不一致", result.details)
+        self.assertIn("100.01", result.details)
+
+    def test_ambiguous_capitals_do_not_turn_into_a_guessed_amount(self):
+        for upper in ("", "元", "壹佰壹元整", "壹拾佰元整", "壹元整贰", "壹仟零零壹元整",
+                      "壹万万元整", "壹佰元伍角贰角", "人民币壹佰圆伍", "壹佰元O角"):
+            with self.subTest(upper=upper):
+                result = compare_fields(f"价税合计（大写）{upper}（小写）100", "价税合计：100")
+                self.assertEqual(result.status, "待复核")
+                self.assertIn("大写金额", result.details)
+        # No number is inferred from capital text alone.
+        result = compare_fields("价税合计（大写）壹佰元整", "价税合计：100")
+        self.assertEqual((result.status, result.source_amount, result.difference), ("待复核", "", ""))
+
+    def test_same_page_warning_does_not_change_retrieval_or_currency_rules(self):
+        header = "记账凭证\n核算单位：甲公司\n凭证日期：2026-05-01\n凭证号：0001\n"
+        for upper in ("壹仟元整", "壹佰壹元整"):
+            item = f"价税合计（大写）{upper}（小写）100"
+            self.assertEqual(voucher_identity(header + item), ("甲公司", "2026-05-01", "0001"))
+            result = compare_fields("币种：美元\n" + item, "价税合计：100")
+            self.assertEqual((result.status, result.difference), ("待复核", ""))
+
+    def test_repeated_or_reversed_amount_markers_do_not_select_the_first_number(self):
+        first = "价税合计（大写）壹佰元整（小写）100.00"
+        for text in (first + "\n（小写）200.00", first + "\n（大写）壹仟元整",
+                     "价税合计（小写）100.00\n（大写）壹仟元整",
+                     "价税合计（大写）壹佰元整；实际付款（小写）100.00",
+                     "价税合计（大写）壹佰元整\n实际付款（小写）100.00"):
+            for other in ("90", "100"):
+                with self.subTest(text=text, other=other):
+                    result = compare_fields(text, "价税合计：" + other)
+                    self.assertEqual((result.status, result.difference), ("待复核", ""))
+
+    def test_spaces_inside_uppercase_are_not_a_currency_unit_override(self):
+        source = "价税合计（大写）壹 万 元 整（小写）100.00"
+        result = compare_fields(source, "价税合计：90")
+        self.assertEqual((result.status, result.difference), ("金额差异", "+10.00"))
+        self.assertIn("10000.00", result.details)
+        for prefix in ("单位：万元\n", "币种：美元\n"):
+            result = compare_fields(prefix + source, "价税合计：90")
+            self.assertEqual((result.status, result.difference), ("待复核", ""))
 
     def test_ambiguous_ocr_suffixes(self):
         for text in ("金额:100 元1角", "金额:100 单位:万", "金额:100。20",

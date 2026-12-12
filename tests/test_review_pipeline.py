@@ -81,6 +81,35 @@ class PipelineTests(unittest.TestCase):
         summary = {name: value for name, value, _ in wb["统计汇总"].values}
         self.assertEqual((summary["待复核"], summary["金额一致"]), (1, 0))
 
+    def test_uppercase_conflict_reaches_excel_and_is_checked_per_candidate(self):
+        pdf(self.r/"原件.pdf", 2)
+        pdf(self.v/"样本.PDF")
+
+        def scan(upper):
+            text = ("记账凭证\n核算单位：甲公司\n凭证日期：2026-05-01\n凭证号：0001\n"
+                    f"价税合计（大写）{upper}\n（小写）￥100.00")
+            return SimpleNamespace(get_full_text=lambda: text, avg_confidence=.99)
+
+        # The most similar reference repeats the source error. The alternative does not.
+        self.recognize.side_effect = [scan("壹仟元整"), scan("壹佰元整"), scan("壹仟元整")]
+        stats = self.process()
+        self.assertEqual((stats["conflicts"], stats["matched"]), (1, 0))
+        wb = load_workbook(stats["report_path"])
+        self.addCleanup(wb.close)
+        sheet = wb["对比结果"]
+        self.assertEqual((sheet["D2"].value, sheet["G2"].value), ("字段冲突", 0))
+        self.assertIn("待核页价税合计大小写金额不一致", sheet["K2"].value)
+        self.assertIn("参照页价税合计大小写金额不一致", sheet["K2"].value)
+        choices = iter(wb["候选页"].values)
+        headers = next(choices)
+        first, other = [dict(zip(headers, row)) for row in choices]
+        self.assertEqual(first["参照页码"], 1)
+        self.assertEqual((other["参照页码"], other["核查状态"]), (2, "字段冲突"))
+        self.assertIn("待核页价税合计大小写金额不一致", other["核查说明"])
+        self.assertNotIn("参照页价税合计大小写金额不一致", other["核查说明"])
+        summary = {k: v for k, v, _ in wb["统计汇总"].values}
+        self.assertEqual((summary["金额差异或字段冲突"], summary["金额一致"]), (1, 0))
+
     def test_attachment_checklist_keeps_counts_pages_and_original_after_review(self):
         from review_window import ReviewBook
 

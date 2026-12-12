@@ -10,6 +10,8 @@ from datetime import date
 from decimal import Decimal
 from typing import Dict, List, Optional
 
+from rmb_upper import parse_upper_yuan
+
 
 @dataclass(frozen=True)
 class FieldComparison:
@@ -100,9 +102,11 @@ _UNSUPPORTED = re.compile(
     re.I,
 )
 _CURRENCY = re.compile(r"(?:币种|货币单位)[\s:]*([^\s:;,。]+)")
+_AMOUNT_MARKER = re.compile(r"\(\s*[大小]\s*写\s*\)")
 _MONEY = re.compile(
-    r"(?:(?:\(大写\)[\s:]*[人民币零壹贰叁肆伍陆柒捌玖拾佰仟万亿圆元角分整正\s]{1,48})?"
-    r"\(小写\)[\s:]*)?(?:(?:人民币|RMB|CNY)\s*)?"
+    # 限定大写金额的用字，避免跨栏取到另一笔的小写数值。
+    r"(?:(?:\(\s*大\s*写\s*\)(?:\s*:)?([人民币负零壹贰叁肆伍陆柒捌玖拾佰仟万亿圆元角分整正\s]{0,80}))?"
+    r"\(\s*小\s*写\s*\)[\s:]*)?(?:(?:人民币|RMB|CNY)\s*)?"
     r"(?:([+-])\s*(?:¥\s*)?|¥\s*(?:([+-])\s*)?)?"
     r"([0-9]{1,3}(?:,[0-9]{3}){1,5}|[0-9]{1,18})(?:\.([0-9]{1,2}))?"
     r"(?:[ \t]*元整?)?(?=$|[\s;。])",
@@ -118,6 +122,7 @@ class _Page:
     amount: Optional[Decimal] = None
     basis: str = ""
     fields: Dict[str, str] = field(default_factory=dict)
+    upper_amounts: Dict[str, Optional[Decimal]] = field(default_factory=dict)
     evidence: List[str] = field(default_factory=list)
     uncertain: bool = False
     unbalanced: bool = False
@@ -164,6 +169,8 @@ def _read(text: str) -> _Page:
     labels = list(_LABEL.finditer(normalized))
     amounts = {}
     invalid_amount = False
+    unit_parts = []
+    unit_start = 0
     for i, match in enumerate(labels):
         label = re.sub(r"\s", "", match.group())
         end = labels[i + 1].start() if i + 1 < len(labels) else len(text)
@@ -181,14 +188,25 @@ def _read(text: str) -> _Page:
             r"[\s;。]+(?:[+\-¥.,0-9%千万亿角分元]|(?!CNY\b|RMB\b)[A-Z]{3}\b)",
             value[token.end():], re.I,
         ):
-            page.flag(f"{label}无法可靠读取（{text[start:end][:24].strip()}）")
+            subject = label + "大写金额或小写金额" if _AMOUNT_MARKER.match(value) else label
+            page.flag(f"{subject}无法可靠读取（{text[start:end][:24].strip()}）")
             invalid_amount = True
             continue
         page.evidence.append(text[match.start():start + token.end()].strip())
+        if _AMOUNT_MARKER.search(value, token.end()):
+            page.flag(f"{label}大小写标记重复或顺序不明，请核对原件")
+            invalid_amount = True
+            continue
         if label in amounts:
             page.flag(f"{label}重复")
             invalid_amount = True
-        sign, yen_sign, integer, fraction = token.groups()
+        upper, sign, yen_sign, integer, fraction = token.groups()
+        if upper is not None:
+            page.upper_amounts[label] = parse_upper_yuan(upper)
+            if page.upper_amounts[label] is not None:
+                # 排除已确认的大写数字，避免将“壹 万 元”误认成以万元计价。
+                unit_parts.append(normalized[unit_start:start + token.start(1)])
+                unit_start = start + token.end(1)
         amounts[label] = Decimal(
             (sign or yen_sign or "") + integer.replace(",", "") + "." + (fraction or "00")
         )
@@ -203,7 +221,8 @@ def _read(text: str) -> _Page:
         elif dates:
             page.flag("凭证页含多个日期")
 
-    if _UNSUPPORTED.search(normalized) or any(
+    unit_parts.append(normalized[unit_start:])
+    if _UNSUPPORTED.search(" ".join(unit_parts)) or any(
         unit.upper() not in {"人民币", "CNY", "RMB", "元", "¥"}
         for unit in _CURRENCY.findall(normalized)
     ):
@@ -234,11 +253,24 @@ def compare_fields(source_text: str, reference_text: str) -> FieldComparison:
     """Return a field-level hint, not a document match or a sign-off."""
     left = _read(source_text)
     right = _read(reference_text)
-    details = ["待核 " + "，".join(left.evidence), "参照 " + "，".join(right.evidence)]
+    # 在核查时校验大小写，避免金额告警影响按单位、日期和编号检索原件。
+    details = []
+    upper_conflict = False
+    for side, page in (("待核", left), ("参照", right)):
+        for label, upper in page.upper_amounts.items():
+            if upper is None:
+                details.append(f"{side}页{label}大写金额无法可靠读取，请核对原件")
+                page.uncertain = True
+            # 仅单一金额口径或已平衡的借贷金额可用，币种不明时不推算。
+            elif page.amount is not None and upper != page.amount:
+                details.append(f"{side}页{label}大小写金额不一致（大写 {upper:.2f}，小写 {page.amount:.2f}）")
+                upper_conflict = True
+    details.extend(["待核 " + "，".join(left.evidence), "参照 " + "，".join(right.evidence)])
     conflicts = [k for k in left.fields if k in right.fields and left.fields[k] != right.fields[k]]
     if conflicts:
         details.append("、".join(conflicts) + "不一致")
-    status = "字段冲突" if conflicts or left.unbalanced or right.unbalanced else "待复核"
+    conflict = upper_conflict or bool(conflicts) or left.unbalanced or right.unbalanced
+    status = "字段冲突" if conflict else "待复核"
     if any((key in left.fields) != (key in right.fields) for key in ("凭证号", "发票号码")):
         details.append("仅一侧识别到单据编号")
         left.uncertain = True
@@ -261,7 +293,7 @@ def compare_fields(source_text: str, reference_text: str) -> FieldComparison:
             details.append(f"差额（待核减参照）{difference}")
             if delta:
                 status = "金额差异"
-            elif not (conflicts or left.uncertain or right.uncertain):
+            elif not (conflict or left.uncertain or right.uncertain):
                 status = "金额一致"
     return FieldComparison(
         status,
