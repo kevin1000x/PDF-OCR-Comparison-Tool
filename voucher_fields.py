@@ -94,10 +94,16 @@ _LABEL = re.compile(
     + r")|" + "|".join(r"[ \t]*".join(name) for name in _ROLES)
     + r"|(?<![\u3400-\u9fff])(?:金额|日期)"
 )
+# 仅放行带明确机构后缀的名称。“万人民币”“分币”和缺少后缀的简称仍需人工核实。
+_ENTITY_NAME = re.compile(
+    r"[角分千万亿][\u3400-\u9fffA-Za-z0-9()·]*"
+    r"(?:公司|集团|企业|商行|银行|事务所|合作社|中心|医院|学校|大学|研究院|研究所|协会|工厂)"
+    r"[ \t]*(?=$|[;\r\n。])"
+)
 _UNSUPPORTED = re.compile(
     r"美元|美金|日元|日圆|港币|港元|欧元|英镑|澳元|澳币|加元|外币|[€£$]|"
     r"韩元|韩币|瑞郎|法郎|新台币|台币|泰铢|卢布|新加坡元|坡元|新币|卢比|越南盾|林吉特|比索|澳门元|"
-    r"USD|EUR|GBP|AUD|CAD|HKD|JPY|TWD|KRW|CHF|SGD|RUB|THB|INR|单位[\s:]*[角分千万亿]|"
+    r"USD|EUR|GBP|AUD|CAD|HKD|JPY|TWD|KRW|CHF|SGD|RUB|THB|INR|单\s*位[\s:]*[角分千万亿]|"
     r"(?<![壹贰叁肆伍陆柒捌玖拾佰仟])[万亿千]\s*元",
     re.I,
 )
@@ -180,6 +186,10 @@ def _read(text: str) -> _Page:
         if label in _ROLES or label == "日期":
             role = _ALIASES.get(label, label)
             _read_field(page, role, value, text[start:end])
+            # 只从计价单位检查中排除“核算单位”标签，保留原值和同行的其他单位声明。
+            if role == "核算单位" and _ENTITY_NAME.match(value):
+                unit_parts.append(normalized[unit_start:match.start()])
+                unit_start = match.end()
             continue
 
         token = _MONEY.match(value)

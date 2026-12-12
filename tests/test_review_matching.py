@@ -190,6 +190,18 @@ class ReviewMatchingTests(unittest.TestCase):
             ref.confidence = .99
             self.assertEqual(self.match(VoucherGroup(source), ref).match_status, "待复核")
 
+    def test_entity_starting_with_wan_beats_similar_voucher_of_another_company(self):
+        source = page(12890)
+        actual = page(12800, "正确.pdf")
+        for item in (source, actual):
+            item.text = item.text.replace("星海科技有限公司", "万星合成公司")
+        actual.text += "\n" + "合同" * 80
+        distractor = page(12890, "其他单位.pdf")
+        result = self.match(VoucherGroup(source), distractor, actual)
+        self.assertLess(result.similarity, .6)
+        self.assertEqual(result.target_file, "正确.pdf")
+        self.assertEqual((result.match_status, result.difference), ("金额差异", "+90.00"))
+
     def test_identical_unit_date_and_id_can_retrieve_below_cutoff(self):
         common = "记账凭证\n核算单位：甲企业\n2026年01月06日\n凭证号：记字第0128号\n"
         ref = PageFeatures("ref", 1, common + "借方金额：100\n" + "合同" * 80, "凭证")

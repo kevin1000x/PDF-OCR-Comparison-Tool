@@ -99,6 +99,42 @@ class FieldComparisonTests(unittest.TestCase):
                      "发票号码：1234 5678 金额：100"):
             self.assertEqual(compare_fields(text, text).status, "待复核", text)
 
+    def test_accounting_entity_prefix_is_not_a_monetary_unit(self):
+        for name in ("万星合成公司", "千舟合成企业", "亿辰合成集团", "分海合成商行", "角度合成公司"):
+            with self.subTest(name=name):
+                source = voucher("12890").replace("星海科技有限公司", name)
+                reference = source.replace("12890", "12800").replace("核算单位", "核 算 单 位")
+                self.assertEqual(voucher_identity(source), (name, "2026-04-12", "记字第0038号"))
+                self.assertEqual(voucher_identity(source), voucher_identity(reference))
+                result = compare_fields(source, reference)
+                self.assertEqual((result.status, result.difference), ("金额差异", "+90.00"))
+                self.assertNotIn("币种或金额单位不明确", result.details)
+                self.assertEqual(compare_fields(source, source).status, "金额一致")
+                self.assertEqual(compare_fields(source, voucher("12890")).status, "字段冲突")
+
+    def test_actual_unit_declarations_are_not_hidden_by_accounting_entity(self):
+        source = voucher("12890").replace("星海科技有限公司", "万星合成公司")
+        for unit in ("单位：万", "单 位：分", "单位：万元", "计量单位：角",
+                     "货币单位：千元", "单位：亿", "币种：美元"):
+            for text in (unit + "\n" + source, source + "\n" + unit):
+                with self.subTest(text=text):
+                    result = compare_fields(text, source.replace("12890", "12800"))
+                    self.assertEqual((result.status, result.difference), ("待复核", ""))
+                    self.assertIn("币种或金额单位不明确", result.details)
+        for text in ("单 位：分", "核算单位：分", "核算单位：万元", "单位：千",
+                     "核算单位：万圆", "核算单位：千万", "核算单位：万星公司\n核算单位：分"):
+            page = text + "\n金额：100"
+            result = compare_fields(page, page)
+            self.assertEqual((result.status, result.difference), ("待复核", ""), text)
+
+    def test_ambiguous_accounting_unit_must_not_be_assumed_to_be_a_company(self):
+        for unit in ("万人民币", "千人 民 币", "分币", "万日币", "角钱", "万块", "千万", "万星"):
+            with self.subTest(unit=unit):
+                text = f"核算单位：{unit}\n金额：100"
+                result = compare_fields(text, "单位：元\n金额：100")
+                self.assertEqual((result.status, result.difference), ("待复核", ""))
+                self.assertIn("币种或金额单位不明确", result.details)
+
     def test_standalone_voucher_date_conflict(self):
         source = voucher("123")
         self.assertEqual(compare_fields(source, source.replace("12日", "13日")).status,
