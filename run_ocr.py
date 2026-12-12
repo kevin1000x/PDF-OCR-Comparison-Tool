@@ -130,9 +130,12 @@ def _review(vouchers, references, incomplete, notify):
     matcher.flag_reused_pages(results)
     rows = []
     for group, result in zip(groups, results):
+        attachment = result.attachment_review
         rows.append({
             "凭证文件": result.source_file, "凭证页码": result.voucher_page,
             "附件页码": result.attachment_pages, "核查状态": result.match_status,
+            "声明张数": attachment.declared_count if attachment else None,
+            "归组页数": result.attachment_count, "附件提示": attachment.reason if attachment else "",
             "凭证金额": result.source_amount, "参照金额": result.reference_amount,
             "差额": result.difference, "参照文件": result.target_file,
             "参照页码": result.target_page or "",

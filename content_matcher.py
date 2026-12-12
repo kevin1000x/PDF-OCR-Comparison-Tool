@@ -4,7 +4,7 @@
 """
 
 import os
-from voucher_fields import compare_fields, voucher_identity
+from voucher_fields import AttachmentReview, compare_fields, review_attachments, voucher_identity
 import re
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple, Set
@@ -608,12 +608,14 @@ class VoucherGroupMatchResult:
     difference: str = ""
     explanation: str = ""
     reference_regions: list = field(default_factory=list)
+    attachment_review: Optional[AttachmentReview] = None
 
-    def require_review(self, reason: str):
+    def require_review(self, reason: str, *, first=False):
         # 明确的冲突仍需优先展示，不能被较低优先级的待复核提示覆盖。
         if self.match_status == "金额一致":
             self.match_status = "待复核"
-        self.explanation = "；".join(filter(None, (self.explanation, reason)))
+        parts = (reason, self.explanation) if first else (self.explanation, reason)
+        self.explanation = "；".join(filter(None, parts))
 
 
 class VoucherGroupMatcher:
@@ -687,8 +689,10 @@ class VoucherGroupMatcher:
                 result.require_review("多个候选相近，请确认对应关系")
         if not voucher_group.header_detected:
             result.require_review("未识别出凭证首页，已单独列示")
-        if result.attachment_count:
-            result.require_review("仅核对首页，附件需人工核对")
+        else:
+            result.attachment_review = review_attachments(source.text, result.attachment_count)
+            if result.attachment_review:
+                result.require_review(result.attachment_review.reason, first=True)
         return result
 
     def match_groups(self, voucher_groups: List['VoucherGroup']) -> List[VoucherGroupMatchResult]:

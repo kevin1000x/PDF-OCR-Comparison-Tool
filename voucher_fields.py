@@ -24,6 +24,59 @@ class FieldComparison:
 _WIDTH = {code: code - 0xFEE0 for code in range(0xFF01, 0xFF5F)}
 _WIDTH.update(str.maketrans("￥−　", "¥- "))
 
+# “附件”“附”还需张数单位，避免把“附件清单”“附件1”等标题当成声明。
+_ATTACHMENT_LABEL = re.compile(
+    r"(?:^|(?<=[\s;,。号]))(?:"
+    + "|".join(r"[ \t]*".join(label) for label in (
+        "附单据张数", "附单据数", "附件张数", "附件数量",
+    ))
+    + r"|附[ \t]*(?:单[ \t]*据|件[ \t]*数)(?=$|[:\s0-9])"
+    + r"|附(?:[ \t]*件)?(?=[\s:0-9])(?=[\s:]{0,6}[^张:;。]{1,12}张(?=$|[\s;,。0-9])))"
+)
+_ATTACHMENT_COUNT = re.compile(
+    r"""[\s:]*([0-9]{1,4})(?:
+        \s*张(?=$|[\s;,。])(?![ \t,]*[0-9])
+        # 无“张”时只在字段结束处接受数字，避免把“0 至 2 张”截成零张。
+        | (?=[ \t]*(?:
+            $ | [;。] | [\u3400-\u9fff]{2,8}[ \t]*:
+            | \r?\n(?!\s*(?:[0-9张.,+/~至到-]|[^:;。\n张]{1,12}张(?=$|[\s;,。0-9])))
+        ))
+    )""", re.VERBOSE,
+)
+
+
+@dataclass(frozen=True)
+class AttachmentReview:
+    declared_count: Optional[int]
+    reason: str
+
+
+def review_attachments(text: str, page_count: int) -> Optional[AttachmentReview]:
+    """仅检查待核首页。张数与扫描页数可能不同，不能据此断定附件齐全或缺失。"""
+    normalized = text.translate(_WIDTH)
+    labels = list(_ATTACHMENT_LABEL.finditer(normalized))
+    if not labels:
+        if not page_count:
+            return None
+        description = "未识别到附件张数"
+        declared = None
+    else:
+        count = _ATTACHMENT_COUNT.match(normalized, labels[0].end())
+        if len(labels) != 1 or not count:
+            description = "附件张数不明确"
+            declared = None
+        else:
+            declared = int(count[1])
+            if not declared and not page_count:
+                return None
+            description = f"首页注明附件 {declared} 张"
+    if not page_count:
+        reason = f"{description}，未归组到附件页，请核实原件及扫描范围"
+    else:
+        reason = f"{description}，已归组 {page_count} 页，请逐页核实附件归属和内容"
+    return AttachmentReview(declared, reason)
+
+
 _AMOUNT_LABELS = (
     "借方金额", "贷方金额", "价税合计", "合计金额", "金额合计",
     "付款金额", "收款金额", "交易金额", "支付金额", "发票金额", "总金额",

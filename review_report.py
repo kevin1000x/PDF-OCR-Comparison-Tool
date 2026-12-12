@@ -20,6 +20,8 @@ REVIEW_COLUMNS = (
 )
 REGION_COLUMNS = ('凭证金额区域', '参照金额区域')
 FILE_COLUMNS = ('类型', '相对路径', '状态', '页数', '说明', '原件路径', '原件SHA256')
+ATTACHMENT_COLUMNS = ('凭证文件', '凭证页码', '声明张数', '归组页数', '附件页码',
+                      '附件提示', '核查状态', '凭证路径')
 DECISIONS = ('确认一致', '标记异常', '暂时跳过')
 _STATUS = {
     'success': '处理成功', 'partial': '部分失败', 'failed': '失败',
@@ -94,11 +96,12 @@ def _colors(ws, column, labels):
     if ws.max_row < 2:
         return
     for label, rgb in labels.items():
-        rule = CellIsRule(operator='equal', formula=[f'"{label}"'], fill=_fill(rgb))
+        formula = f'"{label}"' if isinstance(label, str) else str(label)
+        rule = CellIsRule(operator='equal', formula=[formula], fill=_fill(rgb))
         ws.conditional_formatting.add(f'{column}2:{column}{ws.max_row}', rule)
 
 
-def _summary(stats):
+def _summary(stats, attachment_groups):
     state = _STATUS.get(stats.get('status'), '状态未知')
     metrics = [
         ('处理状态', state, '处理状态仅说明文件处理情况。请先到文件清单检查失败或遗漏的文件。'),
@@ -113,6 +116,7 @@ def _summary(stats):
         ('金额差异或字段冲突', stats.get('conflicts', 0), '优先查看有差异的凭证。差额为凭证金额减参照金额。'),
         ('待复核', stats.get('pending', 0), '对照双方原件核实有歧义的内容。'),
         ('未找到', stats.get('unmatched', 0), '未检索到候选页，请检查参照资料范围。'),
+        ('需核实附件的凭证组数', attachment_groups, '与核查状态重叠。附件张数和扫描页数不能直接换算。'),
         ('RapidOCR 调用次数', stats.get('rapid_calls', 0), '引擎调用次数与处理文件数分开统计。'),
         ('DeepSeek 调用次数', stats.get('deepseek_calls', 0), '相似度仅供定位候选页，不能证明单据一致。'),
         ('人工复核', '操作提示', '在对比结果中按核查状态筛选，核实双方页码。填写复核结论、复核人、意见和时间。统计值为导出时的机器结果。'),
@@ -149,8 +153,15 @@ def write_report(path: Path, rows: list[dict], files: list[dict], stats: dict) -
     manifest = wb.create_sheet('文件清单')
     _table(manifest, FILE_COLUMNS, (14, 38, 16, 12, 60, 54, 70), files, 'C2')
     _colors(manifest, 'C', {'成功': good, '失败': danger, '跳过': caution})
+    attachments = [row for row in rows if row.get('附件提示')]
+    if attachments:
+        checklist = wb.create_sheet('附件清单')
+        _table(checklist, ATTACHMENT_COLUMNS, (30, 14, 14, 14, 18, 55, 16, 52),
+               attachments, 'C2')
+        _colors(checklist, 'D', {0: caution})
+        _colors(checklist, 'G', {'金额差异': danger, '字段冲突': danger})
     summary = wb.create_sheet('统计汇总')
-    _table(summary, ('指标', '数值', '说明'), (27, 19, 76), _summary(stats))
+    _table(summary, ('指标', '数值', '说明'), (27, 19, 76), _summary(stats, len(attachments)))
     _colors(summary, 'B', {'处理成功': good, '失败': danger, '部分失败': caution})
 
     # 临时文件与目标同目录。发布时使用不覆盖现有文件的原子操作以避免并发写入。

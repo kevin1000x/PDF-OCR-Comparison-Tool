@@ -81,6 +81,45 @@ class PipelineTests(unittest.TestCase):
         summary = {name: value for name, value, _ in wb["统计汇总"].values}
         self.assertEqual((summary["待复核"], summary["金额一致"]), (1, 0))
 
+    def test_attachment_checklist_keeps_counts_pages_and_original_after_review(self):
+        from review_window import ReviewBook
+
+        pdf(self.r/"原件.pdf", 2)
+        pdf(self.v/"一册.pdf", 4)
+        original = ocr().get_full_text()
+        second = original.replace("0038", "0039")
+
+        def scan(text):
+            return SimpleNamespace(get_full_text=lambda: text, avg_confidence=.99)
+
+        self.recognize.side_effect = [
+            scan(original), scan(second),
+            scan(original + "\n附单据数：1张"),
+            scan(second.replace("12800", "12890") + "\n附件张数：１"),
+            scan("采购合同\n附单据数：9张"), scan("报销审批单"),
+        ]
+        stats = self.process()
+        self.assertEqual((stats["pending"], stats["conflicts"], stats["matched"]), (1, 1, 0))
+        path = stats["report_path"]
+        book = ReviewBook(path)
+        self.assertEqual(book.rows[2]["核查状态"], "待复核")
+        self.assertIn("未归组到附件页", book.rows[2]["核查说明"])
+        self.assertEqual((book.rows[3]["核查状态"], book.rows[3]["差额"]), ("金额差异", 90))
+        book.save(2, "暂时跳过", "复核员", "查找附件")
+        wb = load_workbook(path)
+        self.addCleanup(wb.close)
+        rows = iter(wb["附件清单"].values)
+        columns = next(rows)
+        missing, scanned = [dict(zip(columns, values)) for values in rows]
+        self.assertEqual((missing["凭证页码"], missing["声明张数"], missing["归组页数"]), (1, 1, 0))
+        self.assertEqual((scanned["凭证页码"], scanned["声明张数"], scanned["归组页数"]), (2, 1, 2))
+        self.assertEqual(scanned["附件页码"], "P3-P4")
+        self.assertEqual(scanned["核查状态"], "金额差异")
+        self.assertEqual(scanned["凭证路径"], str(self.v/"一册.pdf"))
+        self.assertIn("未归组到附件页", missing["附件提示"])
+        summary = {name: value for name, value, _ in wb["统计汇总"].values}
+        self.assertEqual(summary["需核实附件的凭证组数"], 2)
+
     def test_empty_and_overlapping_folders(self):
         self.assertEqual(self.process()["status"], "no_files")
         pdf(self.v/"a.pdf")
