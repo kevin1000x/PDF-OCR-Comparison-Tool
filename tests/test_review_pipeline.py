@@ -67,6 +67,20 @@ class PipelineTests(unittest.TestCase):
         self.assertNotEqual(self.process()["report_path"], str(path))
         self.assertEqual(path.read_bytes(), original)
 
+    def test_undated_same_number_vouchers_are_pending_in_report_and_summary(self):
+        self.inputs()
+        text = ocr().get_full_text().replace("2026年04月12日\n", "")
+        self.recognize.return_value = SimpleNamespace(get_full_text=lambda: text, avg_confidence=.99)
+        stats = self.process()
+        self.assertEqual((stats["pending"], stats["matched"]), (1, 0))
+        wb = load_workbook(stats["report_path"])
+        self.addCleanup(wb.close)
+        sheet = wb["对比结果"]
+        self.assertEqual((sheet["D2"].value, sheet["G2"].value), ("待复核", 0))
+        self.assertIn("双方均未识别到凭证日期", sheet["K2"].value)
+        summary = {name: value for name, value, _ in wb["统计汇总"].values}
+        self.assertEqual((summary["待复核"], summary["金额一致"]), (1, 0))
+
     def test_empty_and_overlapping_folders(self):
         self.assertEqual(self.process()["status"], "no_files")
         pdf(self.v/"a.pdf")

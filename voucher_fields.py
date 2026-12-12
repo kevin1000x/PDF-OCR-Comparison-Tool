@@ -191,8 +191,12 @@ def compare_fields(source_text: str, reference_text: str) -> FieldComparison:
         left.uncertain = True
     if left.fields.get("凭证号") and right.fields.get("凭证号"):
         left_dates, right_dates = _voucher_dates(left.fields), _voucher_dates(right.fields)
-        if left_dates != right_dates or len(left_dates) > 1:
-            details.append("凭证日期不一致、缺失或存在多个日期，请核实期间")
+        # 凭证号可能按月重用。两边都没读到日期也无法确认期间。
+        if len(left_dates) != 1 or left_dates != right_dates:
+            if not left_dates and not right_dates:
+                details.insert(0, "双方均未识别到凭证日期，请核实期间")
+            else:
+                details.append("凭证日期不一致、缺失或存在多个日期，请核实期间")
             left.uncertain = True
     difference = ""
     if left.amount is not None and right.amount is not None:

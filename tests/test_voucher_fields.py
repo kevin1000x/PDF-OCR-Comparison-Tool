@@ -141,6 +141,27 @@ class FieldComparisonTests(unittest.TestCase):
         reference = source.replace("2026年04月12日", "凭证日期：2026年05月12日")
         self.assertEqual(compare_fields(source, reference).status, "待复核")
 
+    def test_same_voucher_number_requires_a_common_period(self):
+        page = "凭证号：记字第0001号\n借方金额：100\n贷方金额：100"
+        dated = "凭证日期：2026年04月12日\n" + page
+        for left, right in (
+            (page, page), (page, dated), (dated, page),
+            ("开票日期：2026-04-12\n" + page, "开票日期：2026-04-12\n" + page),
+            ("记账日期：2026-05-12\n" + dated, "记账日期：2026-05-12\n" + dated),
+        ):
+            with self.subTest(left=left, right=right):
+                result = compare_fields(left, right)
+                self.assertEqual((result.status, result.difference), ("待复核", "0.00"))
+                self.assertIn("核实期间", result.details)
+        self.assertEqual(compare_fields(dated, "记账日期：2026-04-12\n" + page).status,
+                         "金额一致")
+
+    def test_missing_voucher_dates_do_not_hide_a_difference(self):
+        page = "凭证号：0001\n金额：100"
+        result = compare_fields(page, "凭证号：0001\n金额：90")
+        self.assertEqual((result.status, result.difference), ("金额差异", "+10.00"))
+        self.assertIn("核实期间", result.details)
+
     def test_qualified_amounts_and_unrecognized_foreign_units(self):
         for first, second in (("未付款金额：120", "已付款金额：120"),
                               ("本次付款金额：120", "累计付款金额：150"),

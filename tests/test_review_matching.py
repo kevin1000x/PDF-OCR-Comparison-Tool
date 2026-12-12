@@ -6,7 +6,7 @@ from voucher_grouper import VoucherGrouper, VoucherGroup
 
 def page(amount, path="原凭证.pdf", number=1):
     text = (
-        "记账凭证 核算单位：星海科技有限公司 2026年04月12日 凭证号：记字第0038号 "
+        "记账凭证\n核算单位：星海科技有限公司\n2026年04月12日\n凭证号：记字第0038号 "
         "附单据数：1张 摘要：支付三月份办公用品采购款 会计科目：管理费用—办公费 "
         f"借方金额：{amount}.00 贷方金额：{amount}.00 制单：张三 复核：李四 出纳：王五"
     )
@@ -24,6 +24,10 @@ class ReviewMatchingTests(unittest.TestCase):
         self.assertGreater(result.similarity, .95)
         self.assertEqual(result.match_status, "金额差异")
         self.assertEqual(result.difference, "+90.00")
+
+    def test_single_dated_candidate_with_equal_amounts(self):
+        result = self.match(VoucherGroup(page(12800)), page(12800))
+        self.assertEqual(result.match_status, "金额一致")
 
     def test_attachment_cannot_replace_voucher(self):
         attachment = PageFeatures("扫描.pdf", 2, "采购合同" * 60, "")
