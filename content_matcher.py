@@ -4,6 +4,7 @@
 """
 
 import os
+from voucher_fields import AttachmentReview, compare_fields, review_attachments, voucher_identity
 import re
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple, Set
@@ -26,6 +27,8 @@ class PageFeatures:
     numbers: List[str] = field(default_factory=list)  # 编号
     keywords: List[str] = field(default_factory=list)  # 关键词
     text_hash: str = ""  # 文本哈希（用于快速比对）
+    confidence: Optional[float] = None
+    amount_regions: list = field(default_factory=list)
     
     def __post_init__(self):
         """计算文本哈希"""
@@ -200,9 +203,7 @@ class TFIDFMatcher:
             self.ref_pages = pages
             texts = [p.text for p in pages]
             
-            # 根据文档数量调整max_df，避免少量文档时的问题
-            n_docs = len(texts)
-            max_df_value = 0.95 if n_docs > 10 else 1.0
+            # 同一批凭证可能共用一套模板。去掉所有共用字段会使相似度仅剩数字。
 
             # 使用字符级n-gram，对中文更友好
             self.vectorizer = TfidfVectorizer(
@@ -210,7 +211,7 @@ class TFIDFMatcher:
                 ngram_range=self.ngram_range,
                 max_features=10000,  # 限制特征数量
                 min_df=1,
-                max_df=max_df_value
+                max_df=1.0
             )
             
             self.ref_vectors = self.vectorizer.fit_transform(texts)
@@ -226,7 +227,7 @@ class TFIDFMatcher:
             self._is_fitted = False
     
     def find_similar(self, query_text: str, top_k: int = 5, 
-                     min_similarity: float = 0.3) -> List[Tuple['PageFeatures', float]]:
+                     min_similarity: float = 0.3, preferred=()) -> List[Tuple['PageFeatures', float]]:
         """
         查找与查询文本最相似的页面
         
@@ -247,25 +248,23 @@ class TFIDFMatcher:
             query_vec = self.vectorizer.transform([query_text])
             similarities = cosine_similarity(query_vec, self.ref_vectors)[0]
             
-            # 获取top_k个最高相似度的索引
-            if len(similarities) <= top_k:
-                top_indices = list(range(len(similarities)))
-            else:
-                top_indices = similarities.argsort()[-top_k:][::-1]
-            
-            results = []
-            for idx in top_indices:
-                sim = similarities[idx]
-                if sim >= min_similarity:
-                    results.append((self.ref_pages[idx], float(sim)))
-            
-            # 按相似度降序排列
-            results.sort(key=lambda x: -x[1])
-            return results
-            
+            # 稳定排序保证同分时按文件和页码顺序。优先级只影响顺序，不篡改相似度。
+            if top_k <= 0:
+                return []
+            preferred = set(preferred)
+            indices = sorted(preferred, key=lambda i: (-similarities[i], i))[:top_k]
+            if len(indices) < top_k:
+                for idx in (-similarities).argsort(kind="stable"):
+                    if similarities[idx] < min_similarity:
+                        break
+                    if idx not in preferred:
+                        indices.append(idx)
+                    if len(indices) == top_k:
+                        break
+            return [(self.ref_pages[i], float(similarities[i])) for i in indices]
+
         except Exception as e:
-            logger.error(f"TF-IDF search failed: {e}")
-            return []
+            raise RuntimeError(f"参照资料检索失败: {e}") from e
     
     def find_similar_batch(self, query_texts: List[str], top_k: int = 5,
                            min_similarity: float = 0.3) -> List[List[Tuple['PageFeatures', float]]]:
@@ -407,6 +406,7 @@ class ContentMatcher:
         for page in pages:
             self.reference_index.add_page(page)
         
+        self.tfidf_matcher = TFIDFMatcher()
         # 同时构建TF-IDF索引
         if self.use_tfidf and pages:
             logger.info("Building TF-IDF index...")
@@ -590,133 +590,152 @@ class ContentMatcher:
 
 @dataclass
 class VoucherGroupMatchResult:
-    """凭证组匹配结果"""
-    source_file: str           # 源文件路径
-    voucher_page: int          # 凭证首页页码
-    attachment_pages: str      # 附件页码范围（如 "P2-P5"）
-    attachment_count: int      # 附件数量
-    total_pages: int           # 凭证组总页数
-    match_status: str          # 匹配状态: "完全匹配", "部分匹配", "未找到"
-    target_file: str           # 匹配的目标文件
-    target_pages: str          # 目标文件页码范围
-    similarity: float          # 相似度
-    match_details: str = ""    # 匹配详情（哪些页面匹配到了）
+    """相似度只决定推荐的候选页。核查状态是字段提示，不能替代复核结论。"""
+    source_file: str
+    voucher_page: int
+    attachment_pages: str
+    attachment_count: int
+    total_pages: int
+    match_status: str
+    target_file: str
+    target_pages: str
+    similarity: float
+    match_details: str = ""
+    target_path: str = ""
+    target_page: int = 0
+    source_amount: str = ""
+    reference_amount: str = ""
+    difference: str = ""
+    explanation: str = ""
+    reference_regions: list = field(default_factory=list)
+    attachment_review: Optional[AttachmentReview] = None
+    alternatives: List['VoucherGroupMatchResult'] = field(default_factory=list)
+
+    def require_review(self, reason: str, *, first=False):
+        # 明确的冲突仍需优先展示，不能被较低优先级的待复核提示覆盖。
+        if self.match_status == "金额一致":
+            self.match_status = "待复核"
+        parts = (reason, self.explanation) if first else (self.explanation, reason)
+        self.explanation = "；".join(filter(None, parts))
 
 
 class VoucherGroupMatcher:
-    """凭证组匹配器 - 以凭证组为单位进行匹配"""
-    
+    """逐组推荐参照页，核对的范围严格限定在两张首页。"""
+
     def __init__(self, content_matcher: ContentMatcher):
         self.content_matcher = content_matcher
-        
-    def match_group(self, voucher_group: 'VoucherGroup') -> VoucherGroupMatchResult:
-        """
-        匹配单个凭证组
-        
-        策略：使用凭证组的合并文本进行匹配，找到最相似的参照页面
-        
-        Args:
-            voucher_group: 凭证组对象
-            
-        Returns:
-            VoucherGroupMatchResult
-        """
-        from pathlib import Path
-        
-        # 使用合并文本进行匹配
-        combined_text = voucher_group.combined_text
-        matches = self.content_matcher.find_matches_fulltext(combined_text)
-        
-        source_file = Path(voucher_group.file_path).name
-        voucher_page = voucher_group.voucher_page_num
-        attachment_range = voucher_group.attachment_range
-        attachment_count = len(voucher_group.attachment_pages)
-        total_pages = voucher_group.total_pages
-        
-        if not matches:
-            return VoucherGroupMatchResult(
-                source_file=source_file,
-                voucher_page=voucher_page,
-                attachment_pages=attachment_range,
-                attachment_count=attachment_count,
-                total_pages=total_pages,
-                match_status="未找到",
-                target_file="-",
-                target_pages="-",
-                similarity=0.0
+        self.by_identity = defaultdict(list)
+        for i, page in enumerate(content_matcher.reference_pages):
+            identity = voucher_identity(page.text)
+            if identity:
+                self.by_identity[identity].append(i)
+
+    def _candidates(self, source, preferred):
+        index = self.content_matcher
+        # 即使有全文相同的参照，也保留相近的其他候选供人工排查。
+        if index.use_tfidf and index.tfidf_matcher._is_fitted:
+            return index.tfidf_matcher.find_similar(
+                source.text, top_k=3, min_similarity=index.partial_threshold, preferred=preferred
             )
-        
-        # 获取最佳匹配
-        best_match, best_similarity = matches[0]
-        
-        # 判断匹配状态
-        if best_similarity >= self.content_matcher.exact_threshold:
-            status = "完全匹配"
-        elif best_similarity >= self.content_matcher.similarity_threshold:
-            status = "部分匹配"
-        else:
-            status = "低相似度"
-        
-        # 生成匹配详情
-        match_details = []
-        for match_page, sim in matches[:3]:  # 显示前3个匹配
-            match_details.append(f"{Path(match_page.file_path).name}:P{match_page.page_num}({sim:.0%})")
-        
-        return VoucherGroupMatchResult(
-            source_file=source_file,
-            voucher_page=voucher_page,
-            attachment_pages=attachment_range,
-            attachment_count=attachment_count,
-            total_pages=total_pages,
-            match_status=status,
-            target_file=Path(best_match.file_path).name,
-            target_pages=f"P{best_match.page_num}",
-            similarity=best_similarity,
-            match_details=", ".join(match_details)
+        preferred = set(preferred)
+        ranked = []
+        for i, page in enumerate(index.reference_pages):
+            score = index.calculate_similarity(source.text, page.text)
+            if i in preferred or score >= index.partial_threshold:
+                ranked.append((i not in preferred, -score, i))
+        return [(index.reference_pages[i], -score) for _, score, i in sorted(ranked)[:3]]
+
+    def match_group(self, voucher_group: 'VoucherGroup') -> VoucherGroupMatchResult:
+        source = voucher_group.voucher_page
+        preferred = self.by_identity.get(voucher_identity(source.text), ())
+        matches = self._candidates(source, preferred)
+        result = self._compare_page(voucher_group, matches, preferred, 0)
+        result.alternatives = [
+            self._compare_page(voucher_group, matches, preferred, i) for i in range(1, len(matches))
+        ]
+        result.match_details = "；".join(
+            f"{p.file_path} P{p.page_num} ({min(1.0, sim):.2%})" for p, sim in matches
         )
-    
+        return result
+
+    def _compare_page(self, voucher_group, matches, preferred, index):
+        """仅首选进入机器统计。备选页独立核对，不沿用首选的金额或定位框。"""
+        source = voucher_group.voucher_page
+        result = VoucherGroupMatchResult(
+            source_file=Path(source.file_path).name,
+            voucher_page=source.page_num,
+            attachment_pages=voucher_group.attachment_range,
+            attachment_count=len(voucher_group.attachment_pages),
+            total_pages=voucher_group.total_pages,
+            match_status="未找到", target_file="", target_pages="", similarity=0.0,
+        )
+        if not matches:
+            result.explanation = "未检索到相似度达到候选阈值的参照页，请人工查找"
+            result.source_amount = compare_fields(source.text, "").source_amount
+        else:
+            target, score = matches[index]
+            fields = compare_fields(source.text, target.text)
+            result.match_status = fields.status
+            result.target_path = target.file_path
+            result.reference_regions = target.amount_regions
+            result.target_file = Path(target.file_path).name
+            result.target_page = target.page_num
+            result.target_pages = f"P{target.page_num}"
+            result.similarity = min(1.0, score)
+            result.source_amount = fields.source_amount
+            result.reference_amount = fields.reference_amount
+            result.difference = fields.difference
+            result.explanation = fields.details
+            if index:
+                result.require_review("备选参照页，请人工核实对应关系")
+            elif preferred:
+                result.explanation += "；按相同核算单位、日期和凭证号优先列示"
+                if len(preferred) > 1:
+                    result.require_review("同一单位日期和凭证号存在多个参照页")
+            if any(p.confidence is None or not .85 <= p.confidence <= 1 for p in (source, target)):
+                result.require_review("OCR 置信度较低或未知，请核对原件")
+            if score < self.content_matcher.exact_threshold:
+                result.require_review("候选文本相似度偏低，请核实是否同一笔")
+            if index == 0 and len(matches) > 1 and score - matches[1][1] < 0.03:
+                result.require_review("多个候选相近，请确认对应关系")
+        if not voucher_group.header_detected:
+            result.require_review("未识别出凭证首页，已单独列示")
+        else:
+            result.attachment_review = review_attachments(source.text, result.attachment_count)
+            if result.attachment_review:
+                result.require_review(result.attachment_review.reason, first=True)
+        return result
+
     def match_groups(self, voucher_groups: List['VoucherGroup']) -> List[VoucherGroupMatchResult]:
-        """
-        批量匹配凭证组
-        
-        Args:
-            voucher_groups: 凭证组列表
-            
-        Returns:
-            VoucherGroupMatchResult列表
-        """
-        results = []
-        for group in voucher_groups:
-            result = self.match_group(group)
-            results.append(result)
-            logger.debug(f"Matched voucher P{group.voucher_page_num}: {result.match_status} ({result.similarity:.2f})")
+        results = [self.match_group(group) for group in voucher_groups]
+        self.flag_reused_pages(results)
         return results
-    
-    def generate_summary(self, results: List[VoucherGroupMatchResult]) -> dict:
-        """
-        生成匹配汇总
-        
-        Args:
-            results: 匹配结果列表
-            
-        Returns:
-            汇总统计字典
-        """
+
+    @staticmethod
+    def flag_reused_pages(results):
+        from collections import Counter
+
+        counts = Counter((r.target_path, r.target_page) for r in results if r.target_path)
+        for result in results:
+            if counts[result.target_path, result.target_page] > 1:
+                result.require_review("同一参照页被多组凭证引用")
+            for other in result.alternatives:
+                if counts[other.target_path, other.target_page]:
+                    other.require_review("该备选页也是其他凭证组的首选，请核实是否重复引用")
+
+    @staticmethod
+    def generate_summary(results: List[VoucherGroupMatchResult]) -> dict:
         total = len(results)
-        matched = sum(1 for r in results if r.match_status == "完全匹配")
-        partial = sum(1 for r in results if r.match_status == "部分匹配")
-        not_found = sum(1 for r in results if r.match_status == "未找到")
-        total_pages = sum(r.total_pages for r in results)
-        total_attachments = sum(r.attachment_count for r in results)
-        
+        matched = sum(r.match_status == "金额一致" for r in results)
+        conflicts = sum(r.match_status in ("金额差异", "字段冲突") for r in results)
+        pending = sum(r.match_status == "待复核" for r in results)
+        not_found = sum(r.match_status == "未找到" for r in results)
         return {
-            'voucher_count': total,
-            'matched': matched,
-            'partial': partial,
-            'not_found': not_found,
-            'match_rate': matched / total if total > 0 else 0,
-            'total_pages': total_pages,
-            'total_attachments': total_attachments
+            'voucher_count': total, 'matched': matched, 'conflicts': conflicts,
+            'pending': pending, 'partial': conflicts + pending, 'not_found': not_found,
+            'match_rate': matched / total if total else 0,
+            'total_pages': sum(r.total_pages for r in results),
+            'total_attachments': sum(r.attachment_count for r in results),
         }
 
 

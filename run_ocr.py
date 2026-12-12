@@ -1,696 +1,301 @@
-"""
-PDF OCR处理工具 - 简化封装
-=============================
+"""本地凭证核查。CLI 和桌面端使用同一个处理流程。"""
 
-功能：
-1. 对两个文件夹中的PDF进行OCR识别
-2. 生成可搜索的PDF文件
-3. 生成内容对比报告
-
-用法：
-    python run_ocr.py <凭证文件夹> <参照资料文件夹> [输出文件夹]
-
-示例：
-    python run_ocr.py "C:/凭证" "C:/扫描资料" "C:/输出结果"
-"""
-
-import os
-import sys
 import argparse
-import shutil
+import json
 import logging
-from pathlib import Path
+import os
 from datetime import datetime
-from typing import List, Dict, Optional, Tuple
-import yaml
+from pathlib import Path
+from typing import Dict, List
 
-# 配置日志
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(levelname)s - %(message)s'
-)
+from content_matcher import ContentMatcher, PageFeatures, VoucherGroupMatcher
+from review_report import file_sha256, write_report
+from searchable_pdf import create_searchable_pdf
+from voucher_grouper import VoucherGrouper
+from voucher_fields import amount_regions
+
 logger = logging.getLogger(__name__)
+MODES = {"rapid": "rapid_only", "hybrid": "smart", "deepseek": "deepseek_only"}
 
 
 def find_pdfs(folder: str) -> List[Path]:
-    """递归查找文件夹中的所有PDF"""
-    folder_path = Path(folder)
-    if not folder_path.exists():
-        logger.error(f"文件夹不存在: {folder}")
-        return []
-    
-    pdfs = list(folder_path.rglob("*.pdf"))
-    logger.info(f"在 {folder} 中找到 {len(pdfs)} 个PDF文件")
-    return pdfs
+    """按稳定顺序遍历。不能忽略无读取权限的子目录。"""
+    def on_error(error):
+        raise error
 
-
-def create_searchable_pdf(input_pdf: Path, output_pdf: Path, ocr_text: str) -> bool:
-    """
-    创建可搜索的PDF（将OCR文本嵌入PDF作为隐藏文本层）
-    
-    使用PyMuPDF将OCR文本添加到PDF中
-    """
-    try:
-        import fitz  # PyMuPDF
-        
-        # 打开原始PDF
-        doc = fitz.open(str(input_pdf))
-        
-        # 解析OCR文本（按页分割）
-        pages_text = ocr_text.split("\n=== 第")
-        page_texts = {}
-        
-        for part in pages_text:
-            if "页 ===" in part:
-                try:
-                    page_num = int(part.split("页 ===")[0].strip())
-                    text = part.split("===\n", 1)[1] if "===\n" in part else ""
-                    page_texts[page_num] = text
-                except:
-                    pass
-        
-        # 为每页添加隐藏文本层
-        for page_num in range(len(doc)):
-            page = doc[page_num]
-            text = page_texts.get(page_num + 1, "")
-            
-            if text:
-                # 在页面上添加不可见的文本（用于搜索）
-                # 使用白色文字覆盖在页面上，实际看不见但可以搜索
-                rect = page.rect
-                # 添加文本到页面（设置为透明/不可见）
-                text_point = fitz.Point(0, 0)
-                page.insert_text(
-                    text_point,
-                    text,
-                    fontsize=1,  # 极小字体
-                    color=(1, 1, 1),  # 白色（不可见）
-                    render_mode=3  # 不可见模式
-                )
-        
-        # 保存带文本层的PDF
-        doc.save(str(output_pdf))
-        doc.close()
-        
-        return True
-        
-    except ImportError:
-        # 如果没有PyMuPDF，使用备选方案
-        logger.warning("PyMuPDF未安装，使用备选方案（复制PDF+保存txt）")
-        try:
-            shutil.copy2(input_pdf, output_pdf)
-            txt_path = output_pdf.with_suffix('.txt')
-            with open(txt_path, 'w', encoding='utf-8') as f:
-                f.write(ocr_text)
-            return True
-        except Exception as e:
-            logger.error(f"创建可搜索PDF失败: {e}")
-            return False
-            
-    except Exception as e:
-        logger.error(f"创建可搜索PDF失败: {e}")
-        return False
-
-
-def run_ocr_pipeline(
-    voucher_folder: str,
-    reference_folder: str, 
-    output_folder: str
-) -> Dict:
-    """
-    运行完整的OCR处理流程
-    
-    Args:
-        voucher_folder: 凭证文件夹路径
-        reference_folder: 参照资料文件夹路径
-        output_folder: 输出文件夹路径
-        
-    Returns:
-        处理结果统计
-    """
-    from pdf_processor import PDFProcessor
-    from deepseek_ocr2_engine import DeepSeekOCR2Engine
-    from content_matcher import ContentMatcher, PageFeatures
-    from ocr_engine import OCRResultExtractor
-    from progress_display import get_progress_display
-    
-    # 创建输出目录
-    output_path = Path(output_folder)
-    voucher_output = output_path / "凭证_可搜索"
-    reference_output = output_path / "参照资料_可搜索"
-    report_path = output_path / "对比报告.xlsx"
-    
-    voucher_output.mkdir(parents=True, exist_ok=True)
-    reference_output.mkdir(parents=True, exist_ok=True)
-    
-    # 初始化组件
-    logger.info("初始化OCR引擎...")
-    pdf_processor = PDFProcessor({'dpi': 150})  # 使用150 DPI提高速度
-    ocr_engine = DeepSeekOCR2Engine({})
-    feature_extractor = OCRResultExtractor()
-    matcher = ContentMatcher({
-        'similarity_threshold': 0.75,
-        'exact_match_threshold': 0.95
-    })
-    
-    # 查找PDF文件
-    voucher_pdfs = find_pdfs(voucher_folder)
-    reference_pdfs = find_pdfs(reference_folder)
-    
-    total_files = len(voucher_pdfs) + len(reference_pdfs)
-    if total_files == 0:
-        logger.warning("未找到任何PDF文件")
-        return {'status': 'no_files'}
-    
-    # 处理结果
-    all_voucher_pages: List[PageFeatures] = []
-    all_reference_pages: List[PageFeatures] = []
-    
-    progress = get_progress_display(True)
-    progress.start(total_files)
-    
-    def process_pdf_folder(
-        pdfs: List[Path], 
-        output_dir: Path,
-        pages_list: List[PageFeatures],
-        folder_type: str
-    ) -> int:
-        """处理一个文件夹中的所有PDF"""
-        processed_pages = 0
-        
-        for pdf_file in pdfs:
-            progress.update_file(pdf_file.name)
-            
-            try:
-                # 获取相对路径用于保存
-                rel_path = pdf_file.name
-                output_pdf = output_dir / rel_path
-                output_pdf.parent.mkdir(parents=True, exist_ok=True)
-                
-                # OCR处理
-                all_text = []
-                page_num = 0
-                
-                for page_num, page_image in pdf_processor.process_pdf(str(pdf_file)):
-                    # OCR识别
-                    ocr_result = ocr_engine.recognize_pdf_page(page_image, page_num)
-                    page_text = ocr_result.get_full_text()
-                    all_text.append(f"=== 第{page_num}页 ===\n{page_text}")
-                    
-                    # 提取特征
-                    features = feature_extractor.extract_features(page_text)
-                    page_features = PageFeatures(
-                        file_path=str(pdf_file),
-                        page_num=page_num,
-                        text=page_text,
-                        doc_type="未分类",
-                        dates=features.get('dates', []),
-                        amounts=features.get('amounts', []),
-                        numbers=features.get('numbers', []),
-                        keywords=features.get('keywords', [])
-                    )
-                    pages_list.append(page_features)
-                    processed_pages += 1
-                
-                # 保存可搜索PDF
-                full_text = "\n\n".join(all_text)
-                create_searchable_pdf(pdf_file, output_pdf, full_text)
-                
-                progress.complete_file()
-                logger.info(f"已处理: {pdf_file.name} ({page_num}页)")
-                
-            except Exception as e:
-                logger.error(f"处理失败 {pdf_file}: {e}")
-                progress.complete_file()
-        
-        return processed_pages
-    
-    try:
-        # 处理参照资料
-        logger.info("\n处理参照资料...")
-        ref_pages = process_pdf_folder(
-            reference_pdfs, reference_output, all_reference_pages, "参照"
-        )
-        
-        # 构建参照索引
-        matcher.build_reference_index(all_reference_pages)
-        
-        # 处理凭证
-        logger.info("\n处理凭证文件...")
-        voucher_pages = process_pdf_folder(
-            voucher_pdfs, voucher_output, all_voucher_pages, "凭证"
-        )
-        
-    finally:
-        progress.stop()
-    
-    # 生成对比报告
-    logger.info("\n生成对比报告...")
-    match_results = []
-    
-    for page in all_voucher_pages:
-        matches = matcher.find_matches(page)
-        if matches:
-            best_match = matches[0]
-            match_results.append({
-                '凭证文件': Path(page.file_path).name,
-                '凭证页码': page.page_num,
-                '匹配状态': '匹配' if best_match[1] > 0.75 else '部分匹配',
-                '参照文件': Path(best_match[0].file_path).name,
-                '参照页码': best_match[0].page_num,
-                '相似度': f"{best_match[1]:.2%}",
-                '凭证关键词': ', '.join(page.keywords[:5]),
-                '参照关键词': ', '.join(best_match[0].keywords[:5])
-            })
-        else:
-            match_results.append({
-                '凭证文件': Path(page.file_path).name,
-                '凭证页码': page.page_num,
-                '匹配状态': '未匹配',
-                '参照文件': '-',
-                '参照页码': '-',
-                '相似度': '-',
-                '凭证关键词': ', '.join(page.keywords[:5]),
-                '参照关键词': '-'
-            })
-    
-    # 保存Excel报告
-    try:
-        import pandas as pd
-        df = pd.DataFrame(match_results)
-        df.to_excel(report_path, index=False, sheet_name='对比结果')
-        logger.info(f"对比报告已保存: {report_path}")
-    except ImportError:
-        # 如果没有pandas，保存为CSV
-        import csv
-        csv_path = output_path / "对比报告.csv"
-        with open(csv_path, 'w', encoding='utf-8-sig', newline='') as f:
-            if match_results:
-                writer = csv.DictWriter(f, fieldnames=match_results[0].keys())
-                writer.writeheader()
-                writer.writerows(match_results)
-        logger.info(f"对比报告已保存: {csv_path}")
-    
-    # 返回统计
-    stats = {
-        'status': 'success',
-        'voucher_files': len(voucher_pdfs),
-        'voucher_pages': voucher_pages,
-        'reference_files': len(reference_pdfs),
-        'reference_pages': ref_pages,
-        'matched': sum(1 for r in match_results if r['匹配状态'] == '匹配'),
-        'partial': sum(1 for r in match_results if r['匹配状态'] == '部分匹配'),
-        'unmatched': sum(1 for r in match_results if r['匹配状态'] == '未匹配'),
-        'output_folder': str(output_path),
-        'report_path': str(report_path)
-    }
-    
-    return stats
-
-
-def main():
-    parser = argparse.ArgumentParser(
-        description='PDF OCR处理工具 - 生成可搜索PDF和对比报告',
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog='''
-示例:
-    python run_ocr.py "C:/凭证" "C:/扫描资料"
-    python run_ocr.py "C:/凭证" "C:/扫描资料" "C:/输出结果"
-        '''
+    root = Path(folder)
+    if not root.is_dir():
+        raise NotADirectoryError(f"文件夹不存在：{root}")
+    return sorted(
+        Path(directory) / name
+        for directory, _, names in os.walk(root, onerror=on_error)
+        for name in names if name.lower().endswith(".pdf")
     )
-    
-    parser.add_argument('voucher_folder', help='凭证文件夹路径')
-    parser.add_argument('reference_folder', help='参照资料文件夹路径')
-    parser.add_argument('output_folder', nargs='?', default=None,
-                        help='输出文件夹路径（默认为当前目录下的 OCR_结果_时间戳）')
-    
-    args = parser.parse_args()
-    
-    # 设置默认输出目录
-    if args.output_folder is None:
-        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        args.output_folder = f"OCR_结果_{timestamp}"
-    
-    # 验证输入路径
-    if not os.path.isdir(args.voucher_folder):
-        logger.error(f"凭证文件夹不存在: {args.voucher_folder}")
-        sys.exit(1)
-    
-    if not os.path.isdir(args.reference_folder):
-        logger.error(f"参照资料文件夹不存在: {args.reference_folder}")
-        sys.exit(1)
-    
-    # 打印配置
-    print("\n" + "="*60)
-    print("PDF OCR处理工具")
-    print("="*60)
-    print(f"凭证文件夹:     {args.voucher_folder}")
-    print(f"参照资料文件夹: {args.reference_folder}")
-    print(f"输出文件夹:     {args.output_folder}")
-    print("="*60 + "\n")
-    
-    # 运行处理
-    try:
-        stats = run_ocr_pipeline(
-            args.voucher_folder,
-            args.reference_folder,
-            args.output_folder
-        )
-        
-        if stats['status'] == 'success':
-            print("\n" + "="*60)
-            print("✅ 处理完成!")
-            print("="*60)
-            print(f"凭证文件: {stats['voucher_files']} 个 ({stats['voucher_pages']} 页)")
-            print(f"参照文件: {stats['reference_files']} 个 ({stats['reference_pages']} 页)")
-            print("-"*60)
-            print(f"匹配:     {stats['matched']} 页")
-            print(f"部分匹配: {stats['partial']} 页")
-            print(f"未匹配:   {stats['unmatched']} 页")
-            print("-"*60)
-            print(f"输出目录: {stats['output_folder']}")
-            print(f"对比报告: {stats['report_path']}")
-            print("="*60)
-        else:
-            print("\n⚠️ 未找到PDF文件")
-            
-    except KeyboardInterrupt:
-        print("\n\n用户中断")
-        sys.exit(1)
-    except Exception as e:
-        logger.error(f"处理失败: {e}")
-        import traceback
-        traceback.print_exc()
-        sys.exit(1)
 
 
-if __name__ == "__main__":
-    main()
+def _make_engine(engine, threshold):
+    from hybrid_ocr_engine import get_hybrid_engine
+
+    if engine == "rapid":
+        # 先报告依赖问题，避免每页都触发延迟加载失败。
+        from rapidocr_onnxruntime import RapidOCR  # noqa: F401
+    return get_hybrid_engine(mode=MODES[engine], confidence_threshold=threshold)
+
+
+def _timestamp():
+    return datetime.now().strftime("OCR_结果_%Y%m%d_%H%M%S_%f")
+
+
+def _output_directory(target):
+    # 复核人可能已在上次的 Excel 中签署。多次运行保留各自的输出。
+    target.mkdir(parents=True, exist_ok=True)
+    if any((target / name).exists() for name in ("对比报告.xlsx", "凭证_可搜索", "参照资料_可搜索")):
+        target = target / _timestamp()
+        target.mkdir()
+    for name in ("凭证_可搜索", "参照资料_可搜索"):
+        (target / name).mkdir()
+    return target
+
+
+def _recognize(path, ocr, dpi, notify):
+    """每次仅渲染一页，避免长扫描件一次性解码耗尽内存。"""
+    import pymupdf as fitz
+    from PIL import Image
+
+    pages = []
+    with fitz.open(str(path)) as doc:
+        if not doc.is_pdf or doc.needs_pass or not len(doc):
+            raise ValueError("不是有效 PDF、文件加密或没有可读页")
+        for n, page in enumerate(doc, 1):
+            notify("status", text=f"{path.name}  第 {n}/{len(doc)} 页")
+            try:
+                if page.rect.get_area() * (dpi / 72) ** 2 > 60_000_000:
+                    raise ValueError("页面过大，请降低 DPI")
+                pix = page.get_pixmap(dpi=dpi, colorspace=fitz.csRGB, alpha=False)
+                with Image.frombytes("RGB", (pix.width, pix.height), pix.samples) as image:
+                    width, height = image.size
+                    del pix
+                    result = ocr.recognize_pdf_page(image, n)
+                text = result.get_full_text().strip()
+                if not text:
+                    raise ValueError("未识别到文字，请检查是否为空页")
+                confidence = getattr(result, "avg_confidence", None)
+                # 全页均值可能掩盖金额、日期或编号中单行的低置信度。
+                tokens = getattr(result, "results", ())
+                for token in tokens:
+                    if any(ch.isdigit() for ch in token.text):
+                        if confidence is None or not 0 <= token.confidence <= 1:
+                            confidence = None
+                            break
+                        confidence = min(confidence, token.confidence)
+                pages.append((text, confidence, amount_regions(tokens, width, height)))
+            except InterruptedError:
+                raise
+            except Exception as exc:
+                raise ValueError(f"第 {n} 页：{exc}") from exc
+    return pages
+
+
+def _process_file(path, dest, ocr, options, cache, notify):
+    """所有页面和导出均成功后，整份文件才可进入索引。缓存只存在于本次重试会话。"""
+    fingerprint = file_sha256(path)
+    key = (str(path), options, fingerprint)
+    pages = cache.get(key) if cache is not None else None
+    reused = pages is not None
+    if not reused:
+        pages = _recognize(path, ocr, options[1], notify)
+    notify("status", text=f"验证文本层：{path.name}")
+    texts = {i: item[0] for i, item in enumerate(pages, 1)}
+    if not create_searchable_pdf(path, dest, texts, expected_sha256=fingerprint):
+        raise ValueError("不能写入或完整回读 PDF 文本层，请检查文件与输出权限")
+    if cache is not None:
+        cache[key] = pages
+    features = [PageFeatures(str(path), n, text, "未分类", confidence=confidence, amount_regions=regions)
+                for n, (text, confidence, regions) in enumerate(pages, 1)]
+    return features, reused, fingerprint
+
+
+def _page_fields(group, result):
+    return {
+        "凭证路径": str(group.file_path), "凭证页码": result.voucher_page,
+        "参照路径": result.target_path, "参照页码": result.target_page or "",
+        "相似度": result.similarity if result.target_path else "",
+        "参照金额": result.reference_amount, "差额": result.difference,
+        "核查状态": result.match_status, "核查说明": result.explanation,
+        "参照金额区域": json.dumps(result.reference_regions),
+    }
+
+
+def _review(vouchers, references, incomplete, notify):
+    index = ContentMatcher({})
+    index.build_reference_index(references)
+    matcher = VoucherGroupMatcher(index)
+    groups = VoucherGrouper().group_pages(vouchers)
+    results = []
+    for i, group in enumerate(groups, 1):
+        notify("status", text=f"核对凭证组 {i}/{len(groups)}")
+        result = matcher.match_group(group)
+        if incomplete:
+            for candidate in (result, *result.alternatives):
+                candidate.require_review("输入文件未全部处理，候选或重复引用可能不完整")
+        results.append(result)
+    matcher.flag_reused_pages(results)
+    rows = []
+    for group, result in zip(groups, results):
+        attachment = result.attachment_review
+        primary = _page_fields(group, result)
+        candidates = []
+        if result.alternatives:
+            candidates.append({**primary, "候选顺位": 1})
+            for rank, other in enumerate(result.alternatives, 2):
+                candidates.append({**_page_fields(group, other), "候选顺位": rank})
+        rows.append({
+            **primary, "候选页": candidates, "候选详情": result.match_details,
+            "凭证文件": result.source_file, "参照文件": result.target_file,
+            "附件页码": result.attachment_pages,
+            "声明张数": attachment.declared_count if attachment else None,
+            "归组页数": result.attachment_count, "附件提示": attachment.reason if attachment else "",
+            "凭证金额": result.source_amount,
+            "凭证金额区域": json.dumps(group.voucher_page.amount_regions),
+        })
+    summary = matcher.generate_summary(results)
+    return rows, {
+        "total_groups": len(results), "matched": summary["matched"],
+        "conflicts": summary["conflicts"], "pending": summary["pending"],
+        "unmatched": summary["not_found"], "partial": summary["partial"],
+    }
 
 
 def run_ocr_pipeline_with_callback(
-    voucher_folder: str,
-    reference_folder: str, 
-    output_folder: str,
-    callback=None,
-    engine: str = 'hybrid',
-    dpi: int = 150,
-    confidence_threshold: float = 0.85
+    voucher_folder: str, reference_folder: str, output_folder: str, callback=None,
+    engine: str = "rapid", dpi: int = 150, confidence_threshold: float = 0.85,
+    retry_cache=None,
 ) -> Dict:
-    """
-    带回调的OCR处理流程（用于GUI）
-    
-    Args:
-        voucher_folder: 凭证文件夹路径
-        reference_folder: 参照资料文件夹路径
-        output_folder: 输出文件夹路径
-        callback: 进度回调函数 callback(msg_type, **kwargs)
-        engine: OCR引擎 ('hybrid', 'paddle', 'deepseek')
-        dpi: PDF转图像DPI
-        confidence_threshold: 混合引擎置信度阈值
-        
-    Returns:
-        处理结果统计
-    """
-    from pdf_processor import PDFProcessor
-    from content_matcher import ContentMatcher, PageFeatures
-    from ocr_engine import OCRResultExtractor
-    
-    def notify(msg_type, **kwargs):
+    """回调可抛出 InterruptedError 取消。文件处理状态和业务核查结论分开统计。"""
+    def notify(kind, **kwargs):
         if callback:
-            callback(msg_type, **kwargs)
-    
-    # 创建输出目录
-    output_path = Path(output_folder)
-    voucher_output = output_path / "凭证_可搜索"
-    reference_output = output_path / "参照资料_可搜索"
-    report_path = output_path / "对比报告.xlsx"
-    
-    voucher_output.mkdir(parents=True, exist_ok=True)
-    reference_output.mkdir(parents=True, exist_ok=True)
-    
-    # 初始化组件
-    notify('status', text='初始化OCR引擎...')
-    notify('log', text=f'初始化OCR引擎: {engine} (DPI={dpi})')
-    
-    pdf_processor = PDFProcessor({'dpi': dpi})
-    
-    # 根据engine参数选择OCR引擎
-    if engine == 'hybrid':
-        from hybrid_ocr_engine import get_hybrid_engine
-        ocr_engine = get_hybrid_engine(
-            mode='smart',
-            confidence_threshold=confidence_threshold
-        )
-        notify('log', text=f'混合引擎: RapidOCR+DeepSeek (阈值={confidence_threshold})')
-    elif engine == 'rapid':
-        from hybrid_ocr_engine import get_hybrid_engine
-        ocr_engine = get_hybrid_engine(mode='rapid_only')
-        notify('log', text='使用RapidOCR引擎 (ONNX加速)')
-    else:  # deepseek
-        from deepseek_ocr2_engine import DeepSeekOCR2Engine
-        ocr_engine = DeepSeekOCR2Engine({})
-        notify('log', text='使用DeepSeek-OCR2引擎')
-    
-    feature_extractor = OCRResultExtractor()
-    matcher = ContentMatcher({
-        'similarity_threshold': 0.75,
-        'exact_match_threshold': 0.95
-    })
-    
-    # 查找PDF文件
-    voucher_pdfs = find_pdfs(voucher_folder)
-    reference_pdfs = find_pdfs(reference_folder)
-    
-    total_files = len(voucher_pdfs) + len(reference_pdfs)
-    if total_files == 0:
-        notify('log', text='未找到任何PDF文件')
-        return {'status': 'no_files'}
-    
-    notify('log', text=f'找到 {len(voucher_pdfs)} 个凭证文件, {len(reference_pdfs)} 个参照文件')
-    
-    # 处理结果
-    all_voucher_pages: List[PageFeatures] = []
-    all_reference_pages: List[PageFeatures] = []
-    processed_files = 0
-    
-    def process_pdf_folder(
-        pdfs: List[Path], 
-        output_dir: Path,
-        pages_list: List[PageFeatures],
-        folder_type: str
-    ) -> int:
-        nonlocal processed_files
-        processed_pages = 0
-        
-        for pdf_file in pdfs:
-            notify('file', text=pdf_file.name)
-            notify('status', text=f'处理{folder_type}: {pdf_file.name}')
-            notify('log', text=f'处理: {pdf_file.name}')
-            
-            try:
-                # 获取相对路径用于保存
-                rel_path = pdf_file.name
-                output_pdf = output_dir / rel_path
-                output_pdf.parent.mkdir(parents=True, exist_ok=True)
-                
-                # OCR处理
-                all_text = []
-                page_num = 0
-                
-                for page_num, page_image in pdf_processor.process_pdf(str(pdf_file)):
-                    # OCR识别
-                    ocr_result = ocr_engine.recognize_pdf_page(page_image, page_num)
-                    page_text = ocr_result.get_full_text()
-                    all_text.append(f"=== 第{page_num}页 ===\n{page_text}")
-                    
-                    # 提取特征
-                    features = feature_extractor.extract_features(page_text)
-                    page_features = PageFeatures(
-                        file_path=str(pdf_file),
-                        page_num=page_num,
-                        text=page_text,
-                        doc_type="未分类",
-                        dates=features.get('dates', []),
-                        amounts=features.get('amounts', []),
-                        numbers=features.get('numbers', []),
-                        keywords=features.get('keywords', [])
-                    )
-                    pages_list.append(page_features)
-                    processed_pages += 1
-                
-                # 保存可搜索PDF
-                full_text = "\n\n".join(all_text)
-                create_searchable_pdf(pdf_file, output_pdf, full_text)
-                
-                processed_files += 1
-                progress = (processed_files / total_files) * 100
-                notify('progress', value=progress)
-                notify('log', text=f'完成: {pdf_file.name} ({page_num}页)')
-                
-            except Exception as e:
-                notify('log', text=f'错误: {pdf_file.name} - {e}')
-                processed_files += 1
-        
-        return processed_pages
-    
-    # 处理参照资料
-    notify('status', text='处理参照资料...')
-    notify('log', text='开始处理参照资料...')
-    ref_pages = process_pdf_folder(
-        reference_pdfs, reference_output, all_reference_pages, "参照"
-    )
-    
-    # 构建参照索引
-    matcher.build_reference_index(all_reference_pages)
-    
-    # 处理凭证
-    notify('status', text='处理凭证文件...')
-    notify('log', text='开始处理凭证文件...')
-    voucher_pages = process_pdf_folder(
-        voucher_pdfs, voucher_output, all_voucher_pages, "凭证"
-    )
-    
-    # === 凭证分组 ===
-    notify('status', text='凭证分组...')
-    notify('log', text='对凭证进行分组（识别凭证和附件）...')
-    
-    from voucher_grouper import VoucherGrouper
-    from content_matcher import VoucherGroupMatcher
-    
-    grouper = VoucherGrouper()
-    voucher_groups = grouper.group_pages(all_voucher_pages)
-    group_summary = grouper.get_summary(voucher_groups)
-    
-    notify('log', text=f"识别到 {group_summary['voucher_count']} 个凭证组，共 {group_summary['total_pages']} 页，附件 {group_summary['total_attachments']} 页")
-    
-    # === 凭证组匹配 ===
-    notify('status', text='匹配凭证组...')
-    notify('log', text='使用全文相似度匹配凭证组...')
-    
-    group_matcher = VoucherGroupMatcher(matcher)
-    group_results = group_matcher.match_groups(voucher_groups)
-    
-    # 生成匹配报告
-    match_results = []
-    for result in group_results:
-        match_results.append({
-            '凭证文件': result.source_file,
-            '凭证页码': f'P{result.voucher_page}',
-            '附件页码': result.attachment_pages,
-            '附件数量': result.attachment_count,
-            '总页数': result.total_pages,
-            '匹配状态': result.match_status,
-            '参照文件': result.target_file,
-            '参照页码': result.target_pages,
-            '相似度': f"{result.similarity:.2%}" if result.similarity > 0 else '-',
-            '匹配详情': result.match_details
-        })
-    
-    # 统计匹配结果
-    match_summary = group_matcher.generate_summary(group_results)
-    notify('log', text=f"匹配完成: 完全匹配 {match_summary['matched']}, 部分匹配 {match_summary['partial']}, 未匹配 {match_summary['not_found']}")
-    
-    # 保存Excel报告
-    try:
-        import pandas as pd
-        df = pd.DataFrame(match_results)
-        df.to_excel(report_path, index=False, sheet_name='对比结果')
-        notify('log', text=f'对比报告已保存: {report_path}')
-    except ImportError:
-        import csv
-        csv_path = output_path / "对比报告.csv"
-        with open(csv_path, 'w', encoding='utf-8-sig', newline='') as f:
-            if match_results:
-                writer = csv.DictWriter(f, fieldnames=match_results[0].keys())
-                writer.writeheader()
-                writer.writerows(match_results)
-        notify('log', text=f'对比报告已保存: {csv_path}')
-    
-    # 获取引擎统计（如果是混合引擎）
-    engine_stats = {}
-    if hasattr(ocr_engine, 'get_stats'):
-        engine_stats = ocr_engine.get_stats()
-        notify('log', text=f"引擎统计: RapidOCR {engine_stats.get('rapid_calls', 0)}次, DeepSeek {engine_stats.get('deepseek_calls', 0)}次")
-    
-    # 生成增强汇总报告
-    try:
-        import pandas as pd
-        from datetime import datetime
-        
-        summary_path = output_path / "汇总报告.xlsx"
-        
-        with pd.ExcelWriter(str(summary_path), engine='openpyxl') as writer:
-            # Sheet 1: 对比结果
-            df_match = pd.DataFrame(match_results)
-            df_match.to_excel(writer, sheet_name='对比结果', index=False)
-            
-            # Sheet 2: 统计汇总
-            matched_count = sum(1 for r in match_results if r['匹配状态'] == '完全匹配')
-            partial_count = sum(1 for r in match_results if r['匹配状态'] in ('部分匹配', '低相似度'))
-            unmatched_count = sum(1 for r in match_results if r['匹配状态'] == '未找到')
-            match_rate = matched_count / len(match_results) * 100 if match_results else 0
+            callback(kind, **kwargs)
 
-            stats_data = {
-                '指标': ['凭证文件数', '凭证页数', '参照文件数', '参照页数', 
-                        '完全匹配', '部分匹配', '未匹配', '匹配率'],
-                '数值': [
-                    len(voucher_pdfs), voucher_pages,
-                    len(reference_pdfs), ref_pages,
-                    matched_count,
-                    partial_count,
-                    unmatched_count,
-                    f"{match_rate:.1f}%"
-                ]
-            }
-            df_stats = pd.DataFrame(stats_data)
-            df_stats.to_excel(writer, sheet_name='统计汇总', index=False)
-            
-            # Sheet 3: 引擎统计
-            if engine_stats:
-                engine_data = {
-                    '引擎': ['RapidOCR', 'DeepSeek', 'Fallback次数'],
-                    '调用次数': [
-                        engine_stats.get('rapid_calls', 0),
-                        engine_stats.get('deepseek_calls', 0),
-                        engine_stats.get('fallback_count', 0)
-                    ]
-                }
-                df_engine = pd.DataFrame(engine_data)
-                df_engine.to_excel(writer, sheet_name='引擎统计', index=False)
-            
-            # Sheet 4: 处理信息
-            info_data = {
-                '项目': ['处理时间', '凭证文件夹', '参照文件夹', '输出文件夹'],
-                '值': [
-                    datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
-                    voucher_folder, reference_folder, str(output_path)
-                ]
-            }
-            df_info = pd.DataFrame(info_data)
-            df_info.to_excel(writer, sheet_name='处理信息', index=False)
-        
-        notify('log', text=f'增强汇总报告已生成: {summary_path}')
-    except Exception as e:
-        notify('log', text=f'增强报告生成失败: {e}')
-    
-    # 返回统计
-    stats = {
-        'status': 'success',
-        'voucher_files': len(voucher_pdfs),
-        'voucher_pages': voucher_pages,
-        'reference_files': len(reference_pdfs),
-        'reference_pages': ref_pages,
-        # 注意：VoucherGroupMatchResult的match_status值为: "完全匹配", "部分匹配", "低相似度", "未找到"
-        'matched': sum(1 for r in match_results if r['匹配状态'] == '完全匹配'),
-        'partial': sum(1 for r in match_results if r['匹配状态'] in ('部分匹配', '低相似度')),
-        'unmatched': sum(1 for r in match_results if r['匹配状态'] == '未找到'),
-        'output_folder': str(output_path),
-        'report_path': str(report_path),
-        # 引擎统计
-        'rapid_calls': engine_stats.get('rapid_calls', 0),
-        'deepseek_calls': engine_stats.get('deepseek_calls', 0),
-        'fallback_count': engine_stats.get('fallback_count', 0)
-    }
-    
+    stats = dict(status="failed", errors=[], report_path="", output_folder=str(output_folder),
+                 voucher_files=0, reference_files=0, successful_files=0, failed_files=0,
+                 voucher_pages=0, reference_pages=0, total_groups=0, matched=0,
+                 conflicts=0, pending=0, partial=0, unmatched=0, rapid_calls=0,
+                 deepseek_calls=0, fallback_count=0)
+
+    def fail(reason, status="failed"):
+        stats["status"] = status
+        stats["errors"].append(reason)
+        notify("log", text=reason)
+        return stats
+
+    try:
+        voucher, reference, output = [
+            Path(path).expanduser().resolve()
+            for path in (voucher_folder, reference_folder, output_folder)
+        ]
+        if voucher.is_relative_to(reference) or reference.is_relative_to(voucher):
+            return fail("凭证和参照资料须使用两个互不包含的文件夹，以免与自身比对")
+        if output.is_relative_to(voucher) or output.is_relative_to(reference):
+            return fail("请将输出文件夹放在两个输入文件夹之外，避免重复读取结果")
+        if engine not in MODES or not 72 <= dpi <= 600 or not 0 <= confidence_threshold <= 1:
+            return fail("请检查 OCR 引擎、DPI 和识别置信度设置")
+        vouchers, refs = find_pdfs(voucher), find_pdfs(reference)
+        stats.update(voucher_files=len(vouchers), reference_files=len(refs))
+        notify("inventory", voucher_files=len(vouchers), reference_files=len(refs))
+        if not vouchers or not refs:
+            missing = "、".join(label for label, items in (("凭证", vouchers), ("参照资料", refs)) if not items)
+            return fail(f"{missing}文件夹没有 PDF，未开始核查", "no_files")
+        notify("status", text="检查识别引擎")
+        ocr = _make_engine(engine, confidence_threshold)
+        output = _output_directory(output)
+        stats["output_folder"] = str(output)
+    except InterruptedError:
+        raise
+    except Exception as exc:
+        return fail(f"初始化失败：{exc}")
+
+    manifest = []
+    total = len(vouchers) + len(refs)
+    ref_pages, voucher_pages = [], []
+    options = (engine, dpi, confidence_threshold)
+    for label, root, inputs, accepted in (
+        ("参照资料", reference, refs, ref_pages), ("凭证", voucher, vouchers, voucher_pages)
+    ):
+        for path in inputs:
+            relative = path.relative_to(root)
+            notify("file", text=str(relative))
+            record = {"类型": label, "相对路径": str(relative), "原件路径": str(path)}
+            try:
+                if not path.is_file() or not path.resolve().is_relative_to(root) or path.is_symlink():
+                    raise ValueError("请使用输入目录中的普通 PDF 文件")
+                dest = output / f"{label}_可搜索" / relative
+                pages, reused, fingerprint = _process_file(path, dest, ocr, options, retry_cache, notify)
+            except InterruptedError:
+                raise
+            except Exception as exc:
+                stats["failed_files"] += 1
+                stats["errors"].append(f"{label}/{relative}：{exc}")
+                record.update(状态="失败", 页数=0, 说明=str(exc))
+                notify("log", text=f"失败：{stats['errors'][-1]}")
+            else:
+                accepted.extend(pages)
+                stats["successful_files"] += 1
+                action = "复用识别结果" if reused else "已识别"
+                record.update(状态="成功", 页数=len(pages), 说明=action, 原件SHA256=fingerprint)
+                notify("log", text=f"{action}：{label}/{relative}（{len(pages)} 页）")
+            manifest.append(record)
+            notify("progress", value=90 * len(manifest) / total)
+
+    stats.update(reference_pages=len(ref_pages), voucher_pages=len(voucher_pages))
+    try:
+        if hasattr(ocr, "get_stats"):
+            counts = ocr.get_stats()
+            for name in ("rapid_calls", "deepseek_calls", "fallback_count"):
+                stats[name] = counts.get(name, 0)
+        rows = []
+        if ref_pages and voucher_pages:
+            rows, summary = _review(voucher_pages, ref_pages, bool(stats["failed_files"]), notify)
+            stats.update(summary)
+            stats["status"] = "partial" if stats["failed_files"] else "success"
+        else:
+            stats["errors"].append("至少一侧没有完整可用的文件，未执行核查")
+        notify("status", text="保存核查底稿")
+        report = output / "对比报告.xlsx"
+        write_report(report, rows, manifest, stats)
+        stats["report_path"] = str(report)
+    except InterruptedError:
+        raise
+    except Exception as exc:
+        return fail(f"核查或报告生成失败：{exc}")
+    notify("log", text=f"核查底稿：{report}")
     return stats
+
+
+def run_ocr_pipeline(voucher_folder, reference_folder, output_folder, **options):
+    return run_ocr_pipeline_with_callback(voucher_folder, reference_folder, output_folder, **options)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="凭证核查：搜索参照页、提示金额差异、生成可复核底稿")
+    parser.add_argument("voucher_folder", help="凭证文件夹")
+    parser.add_argument("reference_folder", help="参照资料文件夹")
+    parser.add_argument("output_folder", nargs="?", default=_timestamp(), help="输出文件夹")
+    parser.add_argument("--engine", choices=tuple(MODES), default="rapid")
+    parser.add_argument("--dpi", type=int, default=150)
+    args = parser.parse_args(argv)
+    try:
+        stats = run_ocr_pipeline(**vars(args))
+    except (KeyboardInterrupt, InterruptedError):
+        return 130
+    for error in stats["errors"]:
+        logger.error("%s", error)
+    print(f"文件成功 {stats['successful_files']}，失败 {stats['failed_files']}。"
+          f"共 {stats['total_groups']} 组，金额一致 {stats['matched']}，差异或冲突 {stats['conflicts']}，"
+          f"待复核 {stats['pending']}，未找到 {stats['unmatched']}。")
+    if stats["report_path"]:
+        print("核查底稿：", stats["report_path"])
+    return {"success": 0, "partial": 2}.get(stats["status"], 1)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

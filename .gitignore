@@ -55,3 +55,10 @@ Thumbs.db
 *.safetensors
 *.ckpt
 *.pth
+
+# 凭证复核输出和本地状态
+对比报告.xlsx
+汇总报告.xlsx
+凭证_可搜索/
+参照资料_可搜索/
+*.review.lock

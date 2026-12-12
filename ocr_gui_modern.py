@@ -1,780 +1,559 @@
-"""
-PDF OCR处理工具 - 现代化GUI v3.0
-=================================
+"""PDF OCR Pro 桌面端：导入凭证、跟踪文件处理情况并复核原件。"""
 
-精致设计版本 - 参照SaaS风格
-- 深色侧边栏 + 浅灰主背景 + 白色卡片
-- 优化配色、间距、层次感
-"""
-
+import logging
 import os
+import queue
+import subprocess
 import sys
 import threading
-import queue
 import time
-from pathlib import Path
 from datetime import datetime
-import logging
-
-# 尝试导入customtkinter
-try:
-    import customtkinter as ctk
-    ctk.set_appearance_mode("light")  # 使用亮色以展示配色
-    ctk.set_default_color_theme("blue")
-    USE_CUSTOM_TK = True
-except ImportError:
-    import tkinter as tk
-    from tkinter import ttk
-    USE_CUSTOM_TK = False
-    print("提示: pip install customtkinter")
-
+from pathlib import Path
 from tkinter import filedialog, messagebox
 
-# 尝试导入拖拽支持
+import customtkinter as ctk
+
 try:
     from tkinterdnd2 import DND_FILES, TkinterDnD
-    USE_DND = True
 except ImportError:
-    USE_DND = False
+    TkinterDnD = None
 
-script_dir = Path(__file__).parent
-sys.path.insert(0, str(script_dir))
-
-logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
+STATS_TAB = "📊 统计数据"
+LOG_TAB = "📜 运行日志"
 
-# ============ 配色方案 ============
+
 class Theme:
-    """中国传统配色：明快清爽"""
-    # 背景色
-    BG_MAIN = "#FDFBF7"          # 主背景 - 米宣纸
-    BG_SIDEBAR = "#F8F9FA"       # 侧边栏 - 霜色 (极淡灰)
-    BG_CARD = "#FFFFFF"          # 卡片 - 纯白
-    
-    # 主色调
-    PRIMARY = "#F29C9F"          # 淡绯 (Danfei) - 柔和的粉红
-    PRIMARY_HOVER = "#E08588"    # 淡绯加深
-
-    # 强调色
-    SUCCESS = "#78A355"          # 柳染 (Willow Green)
-    SUCCESS_HOVER = "#5E8A3D"    # 柳染加深
-    DANGER = "#D93A49"           # 赤红 (Crimson)
-    SECONDARY = "#9D9D9D"        # 银鼠 (Silver Gray)
-
-    # 文字
-    TEXT_DARK = "#333333"        # 漆黑 - 正文
-    TEXT_SIDEBAR = "#4A4A4A"     # 侧边栏深色文字
-    TEXT_MUTED = "#888888"       # 浅灰 - 次要文字
-    TEXT_ON_PRIMARY = "#2C2C2C"  # 按钮上的每字
-    TEXT_ACCENT = "#D93A49"      # 强调文字
-
-    # 边框
-    BORDER = "#EFEFEF"
-
-    # 圆角
-    RADIUS = 10
-    RADIUS_SM = 6
+    BG = "#F3F6F8"
+    WHITE = "#FFFFFF"
+    TEXT = "#132F3A"
+    MUTED = "#506270"
+    BORDER = "#C6D3DB"
+    PRIMARY = "#006B61"
+    HOVER = "#00534B"
+    PALE = "#E0F3EF"
+    ALERT = "#AC3622"
+    CAUTION = "#925300"
 
 
-# ============ 卡片组件 ============
-class Card(ctk.CTkFrame if USE_CUSTOM_TK else object):
-    """白色卡片容器"""
-    def __init__(self, parent, **kwargs):
-        if USE_CUSTOM_TK:
-            super().__init__(
-                parent,
-                fg_color=Theme.BG_CARD,
-                corner_radius=Theme.RADIUS,
-                **kwargs
-            )
-
-
-class FolderInputCard(ctk.CTkFrame if USE_CUSTOM_TK else object):
-    """文件夹输入卡片 - 虚线边框风格"""
-    
-    def __init__(self, parent, title, icon="📁", on_change=None):
-        if USE_CUSTOM_TK:
-            super().__init__(parent, fg_color=Theme.BG_CARD, corner_radius=Theme.RADIUS)
-        
-        self.on_change = on_change
-        self.folder_path = ""
-        
-        if USE_CUSTOM_TK:
-            self._create_ui(title, icon)
-    
-    def _create_ui(self, title, icon):
-        # 标题
-        title_label = ctk.CTkLabel(
-            self,
-            text=f"{icon}  {title}",
-            font=ctk.CTkFont(size=13, weight="bold"),
-            text_color=Theme.TEXT_DARK,
-            anchor="w"
-        )
-        title_label.pack(fill="x", padx=16, pady=(16, 8))
-        
-        # 输入区域 - 整合按钮
-        input_frame = ctk.CTkFrame(self, fg_color="transparent")
-        input_frame.pack(fill="x", padx=16, pady=(0, 16))
-        
+class FolderInputCard(ctk.CTkFrame):
+    def __init__(self, parent, title, placeholder):
+        super().__init__(parent, fg_color=Theme.WHITE, corner_radius=10)
+        self.columnconfigure(0, weight=1)
+        ctk.CTkLabel(
+            self, text=title, font=ctk.CTkFont(size=14, weight="bold"), text_color=Theme.TEXT
+        ).grid(row=0, column=0, sticky="w", padx=15, pady=(8, 3))
+        self.count = ctk.CTkLabel(self, text="", text_color=Theme.MUTED)
+        self.count.grid(row=0, column=1, padx=(8, 15), pady=(8, 3))
         self.entry = ctk.CTkEntry(
-            input_frame,
-            height=40,
-            corner_radius=Theme.RADIUS_SM,
-            border_width=1,
-            border_color=Theme.BORDER,
-            fg_color="#FAF9F6",
-            placeholder_text="拖放文件夹或点击右侧浏览...",
-            placeholder_text_color=Theme.TEXT_MUTED
+            self, height=36, border_width=1, border_color=Theme.BORDER, fg_color=Theme.BG,
+            placeholder_text=placeholder, placeholder_text_color=Theme.MUTED
         )
-        self.entry.pack(side="left", fill="x", expand=True)
-        
+        self.entry.grid(row=1, column=0, sticky="ew", padx=(15, 0), pady=(0, 14))
         self.browse_btn = ctk.CTkButton(
-            input_frame,
-            text="浏览",
-            width=70,
-            height=40,
-            corner_radius=Theme.RADIUS_SM,
-            fg_color=Theme.SECONDARY,
-            hover_color="#7E7E7E",
-            command=self._browse
+            self, text="浏览", width=70, height=36, fg_color=Theme.PALE,
+            text_color=Theme.HOVER, hover_color="#CBE7E1", command=self._browse
         )
-        self.browse_btn.pack(side="right", padx=(8, 0))
-        
-        # 拖拽支持
-        if USE_DND:
+        self.browse_btn.grid(row=1, column=1, padx=(8, 15), pady=(0, 14))
+        if TkinterDnD:
             self.entry.drop_target_register(DND_FILES)
-            self.entry.dnd_bind('<<Drop>>', self._on_drop)
-    
+            self.entry.dnd_bind("<<Drop>>", self._on_drop)
+        self.entry.bind("<KeyRelease>", lambda _: self.count.configure(text=""))
+
     def _browse(self):
-        folder = filedialog.askdirectory()
+        folder = filedialog.askdirectory(parent=self)
         if folder:
             self.set_path(folder)
-    
+
     def _on_drop(self, event):
-        path = event.data.strip('{}')
-        if os.path.isdir(path):
-            self.set_path(path)
-    
+        paths = self.tk.splitlist(event.data)
+        if (self.entry.cget("state") == "normal" and len(paths) == 1
+                and os.path.isdir(paths[0])):
+            self.set_path(paths[0])
+
     def set_path(self, path):
-        self.folder_path = path
-        if USE_CUSTOM_TK:
-            self.entry.delete(0, "end")
-            self.entry.insert(0, path)
-        if self.on_change:
-            self.on_change(path)
-    
+        self.count.configure(text="")
+        self.entry.delete(0, "end")
+        self.entry.insert(0, str(path))
+
     def get_path(self):
-        if USE_CUSTOM_TK:
-            return self.entry.get()
-        return self.folder_path
+        return self.entry.get().strip()
 
 
-# ============ 状态栏 ============
-class StatusBar(ctk.CTkFrame if USE_CUSTOM_TK else object):
-    """底部状态栏"""
-    
-    def __init__(self, parent):
-        if USE_CUSTOM_TK:
-            super().__init__(parent, height=36, fg_color=Theme.BG_CARD, corner_radius=0)
-        
-        self.labels = {}
-        self._create_labels()
-    
-    def _create_labels(self):
-        if not USE_CUSTOM_TK:
-            return
-            
-        items = [
-            ("gpu", "🖥️ GPU: --"),
-            ("speed", "⚡ 速度: --"),
-            ("remaining", "⏱️ 剩余: --"),
-            ("files", "📁 文件: 0/0"),
-        ]
-        
-        for key, text in items:
-            label = ctk.CTkLabel(
-                self, text=text,
-                font=ctk.CTkFont(size=11),
-                text_color=Theme.TEXT_MUTED
-            )
-            label.pack(side="left", padx=20, pady=8)
-            self.labels[key] = label
-    
-    def update_status(self, **kwargs):
-        if not USE_CUSTOM_TK:
-            return
-        for key, value in kwargs.items():
-            if key in self.labels and value is not None:
-                icons = {"gpu": "🖥️", "speed": "⚡", "remaining": "⏱️", "files": "📁"}
-                self.labels[key].configure(text=f"{icons.get(key, '')} {key.title()}: {value}")
+def batch_status(stats):
+    """文件处理成功与金额一致是不同的结论。未知或矛盾的返回值不得标记为成功。"""
+    status = stats.get("status", "failed")
+    if status in ("no_files", "failed", "cancelled", "partial"):
+        return status
+    total = stats.get("voucher_files", 0) + stats.get("reference_files", 0)
+    if (status != "success" or not total or not stats.get("total_groups")
+            or not stats.get("report_path") or stats.get("errors")):
+        return "failed"
+    if stats.get("failed_files") or stats.get("successful_files") != total:
+        return "partial" if stats.get("successful_files") else "failed"
+    return "success"
 
 
-# ============ 主应用 ============
 class ModernOCRApp:
-    """现代化OCR应用界面 v3.0"""
-    
     def __init__(self):
-        if USE_DND:
-            self.root = TkinterDnD.Tk()
-        elif USE_CUSTOM_TK:
-            self.root = ctk.CTk()
-        else:
-            self.root = tk.Tk()
-        
-        self.root.title("PDF OCR Pro")
-        self.root.geometry("1150x780")
+        ctk.set_appearance_mode("light")
+        self.root = TkinterDnD.Tk() if TkinterDnD else ctk.CTk()
+        self.root.title("PDF OCR Pro · 凭证核查")
+        self.root.geometry("1150x760")
         self.root.minsize(950, 650)
-        
-        if USE_CUSTOM_TK:
-            self.root.configure(fg_color=Theme.BG_MAIN)
-        
-        # 状态变量
+        if TkinterDnD:
+            self.root.configure(bg=Theme.BG)
+        else:
+            self.root.configure(fg_color=Theme.BG)
         self.is_running = False
+        self.cancel_event = threading.Event()
+        self.closing = False
         self.msg_queue = queue.Queue()
-        self.start_time = None
-        
-        # 设置
-        self.settings = {
-            'engine': 'hybrid',
-            'dpi': 150,
-            'confidence_threshold': 0.85
-        }
-        
-        if USE_CUSTOM_TK:
-            self._create_modern_ui()
-        
+        self.last_stats = {}
+        self._retry_cache = {}
+        self.review_window = None
+        self.settings = {"engine": "rapid", "confidence_threshold": 0.85}
+        self._create_modern_ui()
+        self.root.protocol("WM_DELETE_WINDOW", self._close)
         self.root.after(100, self._check_queue)
-    
+
     def _create_modern_ui(self):
-        """创建现代化界面 - 顶部导航 + 双栏布局"""
-        # 主布局Grid
-        self.root.grid_columnconfigure(0, weight=4)  # 左侧操作区 (40%)
-        self.root.grid_columnconfigure(1, weight=6)  # 右侧反馈区 (60%)
-        self.root.grid_rowconfigure(0, weight=0)     # 顶部Header (固定高度)
-        self.root.grid_rowconfigure(1, weight=1)     # 主体内容 (自适应)
-
-        # ======== 顶部 Header ========
-        self.header = ctk.CTkFrame(
-            self.root, height=80, corner_radius=0,
-            fg_color=Theme.BG_SIDEBAR # 使用霜色作为Header背景
-        )
-        self.header.grid(row=0, column=0, columnspan=2, sticky="ew")
+        self.root.grid_columnconfigure(0, weight=4, uniform="panel")
+        self.root.grid_columnconfigure(1, weight=6, uniform="panel")
+        self.root.grid_rowconfigure(1, weight=1)
         self._create_header()
-
-        # ======== 左侧操作面板 ========
-        self.left_panel = ctk.CTkFrame(self.root, fg_color=Theme.BG_MAIN, corner_radius=0)
-        self.left_panel.grid(row=1, column=0, sticky="nsew", padx=30, pady=30)
-        self._create_left_panel()
-
-        # ======== 右侧反馈面板 ========
-        self.right_panel = ctk.CTkFrame(self.root, fg_color=Theme.BG_MAIN, corner_radius=0)
-        self.right_panel.grid(row=1, column=1, sticky="nsew", padx=(0, 30), pady=30)
-        self._create_right_panel()
-
-        # ======== 状态栏 ========
-        self.statusbar = StatusBar(self.root)
-        self.statusbar.grid(row=2, column=0, columnspan=2, sticky="ew")
+        left = ctk.CTkFrame(self.root, fg_color=Theme.BG)
+        left.grid(row=1, column=0, sticky="nsew", padx=(24, 16), pady=20)
+        self._create_left_panel(left)
+        right = ctk.CTkFrame(self.root, fg_color=Theme.BG)
+        right.grid(row=1, column=1, sticky="nsew", padx=(0, 24), pady=20)
+        self._create_right_panel(right)
 
     def _create_header(self):
-        """创建顶部导航栏"""
-        # Logo (左侧)
-        logo_frame = ctk.CTkFrame(self.header, fg_color="transparent")
-        logo_frame.pack(side="left", padx=30, pady=15)
-
+        header = ctk.CTkFrame(self.root, fg_color=Theme.WHITE, corner_radius=0)
+        header.grid(row=0, column=0, columnspan=2, sticky="ew")
+        header.grid_columnconfigure(0, weight=1)
         ctk.CTkLabel(
-            logo_frame,
-            text="📄 PDF OCR Pro",
-            font=ctk.CTkFont(size=24, weight="bold"),
-            text_color=Theme.TEXT_DARK
-        ).pack(anchor="w")
-
+            header, text="凭证核查", font=ctk.CTkFont(size=23, weight="bold"),
+            text_color=Theme.TEXT
+        ).grid(row=0, column=0, padx=24, pady=(12, 0), sticky="w")
         ctk.CTkLabel(
-            logo_frame,
-            text="v3.0 · 智能识别", # 副标题
-            font=ctk.CTkFont(size=12),
-            text_color=Theme.TEXT_MUTED
-        ).pack(anchor="w")
-
-        # 设置区域 (右侧)
-        # 使用一个胶囊状容器包裹设置项
-        settings_frame = ctk.CTkFrame(self.header, fg_color="transparent")
-        settings_frame.pack(side="right", padx=30)
-
-        # 1. 引擎
-        self._create_header_setting(settings_frame, "引擎", ["hybrid", "rapid", "deepseek"],
-                                  "hybrid", self._on_engine_change, width=100)
-
-        # 间隔
-        ctk.CTkFrame(settings_frame, width=20, height=1, fg_color="transparent").pack(side="left")
-
-        # 2. DPI
-        self.dpi_var = ctk.StringVar(value="150") # 需要保存引用
-        self._create_header_setting(settings_frame, "DPI", ["100", "150", "200"],
-                                  "150", None, variable=self.dpi_var, width=80)
-
-        # 间隔
-        ctk.CTkFrame(settings_frame, width=20, height=1, fg_color="transparent").pack(side="left")
-
-        # 3. 阈值 (Slider)
-        slider_frame = ctk.CTkFrame(settings_frame, fg_color="transparent")
-        slider_frame.pack(side="left")
-        ctk.CTkLabel(slider_frame, text="阈值", font=ctk.CTkFont(size=11, weight="bold"), text_color=Theme.TEXT_MUTED).pack(anchor="w")
-
-        self.conf_slider = ctk.CTkSlider(
-            slider_frame, from_=0.5, to=1.0, number_of_steps=10, width=100,
-            progress_color=Theme.PRIMARY, button_color=Theme.PRIMARY, button_hover_color=Theme.PRIMARY_HOVER,
-            command=self._on_conf_change
-        )
-        self.conf_slider.pack(side="left", pady=(5,0))
-        self.conf_slider.set(0.85)
-
-        self.conf_value_label = ctk.CTkLabel(slider_frame, text="0.85", font=ctk.CTkFont(size=12), text_color=Theme.TEXT_DARK, width=35)
-        self.conf_value_label.pack(side="left", padx=(5,0), pady=(2,0))
-
-        # 间隔
-        ctk.CTkFrame(settings_frame, width=20, height=1, fg_color="transparent").pack(side="left")
-
-        # 3. 关于按钮
-        ctk.CTkButton(
-            settings_frame,
-            text="ℹ️",
-            width=40,
-            height=36,
-            corner_radius=Theme.RADIUS_SM,
-            fg_color="transparent",
-            hover_color="#E2E8F0",
-            text_color=Theme.TEXT_SIDEBAR,
-            font=ctk.CTkFont(size=16),
-            command=self._show_about
-        ).pack(side="left")
-
-    def _create_header_setting(self, parent, label_text, values, default, command, variable=None, width=100):
-        """创建Header中的单个设置项"""
-        frame = ctk.CTkFrame(parent, fg_color="transparent")
-        frame.pack(side="left")
-
-        ctk.CTkLabel(
-            frame, text=label_text,
-            font=ctk.CTkFont(size=11, weight="bold"),
-            text_color=Theme.TEXT_MUTED
-        ).pack(anchor="w", padx=2)
-
-        if variable is None:
-            if label_text == "引擎":
-                self.engine_var = ctk.StringVar(value=default)
-                variable = self.engine_var
+            header, text="PDF OCR Pro   /   查找原件与核对金额", text_color=Theme.MUTED
+        ).grid(row=1, column=0, sticky="w", padx=24, pady=(0, 10))
+        self.engine_var = ctk.StringVar(value=self.settings["engine"])
+        self.dpi_var = ctk.StringVar(value="150")
+        for col, title, variable, values, command in [
+            (1, "识别引擎", self.engine_var, ["rapid", "hybrid", "deepseek"], self._on_engine_change),
+            (2, "分辨率 DPI", self.dpi_var, ["100", "150", "200"], None)
+        ]:
+            ctk.CTkLabel(header, text=title, text_color=Theme.MUTED).grid(
+                row=0, column=col, sticky="sw", padx=(0, 24)
+            )
+            menu = ctk.CTkOptionMenu(
+                header, variable=variable, values=values, command=command, width=110, height=32,
+                fg_color=Theme.BG, button_color=Theme.PALE, button_hover_color="#CBE7E1",
+                text_color=Theme.TEXT
+            )
+            menu.grid(row=1, column=col, padx=(0, 24), pady=(0, 10))
+            if col == 1:
+                self.engine_menu = menu
             else:
-                variable = ctk.StringVar(value=default)
-
-        menu = ctk.CTkOptionMenu(
-            frame,
-            values=values,
-            variable=variable,
-            width=width,
-            height=32,
-            corner_radius=Theme.RADIUS_SM,
-            fg_color="#FFFFFF",
-            button_color="#F2F4F8",
-            button_hover_color="#E2E8F0",
-            text_color=Theme.TEXT_DARK,
-            dropdown_fg_color="#FFFFFF",
-            dropdown_text_color="#333333",
-            font=ctk.CTkFont(size=13),
-            command=command
+                self.dpi_menu = menu
+        self.threshold_box = ctk.CTkFrame(header, fg_color=Theme.WHITE)
+        self.threshold_box.grid(row=0, column=3, rowspan=2, padx=(0, 24))
+        self.conf_value_label = ctk.CTkLabel(self.threshold_box, text_color=Theme.MUTED)
+        self.conf_value_label.pack(anchor="w")
+        self.conf_slider = ctk.CTkSlider(
+            self.threshold_box, from_=0.5, to=1.0, number_of_steps=10, width=150,
+            progress_color=Theme.PRIMARY, button_color=Theme.PRIMARY,
+            button_hover_color=Theme.HOVER, command=self._on_conf_change
         )
-        menu.pack()
-        return menu
+        self.conf_slider.pack(pady=(5, 8))
+        self.conf_slider.set(self.settings["confidence_threshold"])
+        self._on_conf_change(self.settings["confidence_threshold"])
+        self.threshold_box.grid_remove()
 
-    def _create_left_panel(self):
-        """左侧：输入与操作"""
-        # 1. 文件输入区 (卡片堆叠)
-        input_group = ctk.CTkFrame(self.left_panel, fg_color="transparent")
-        input_group.pack(fill="x", pady=(0, 20))
+    def _on_engine_change(self, value):
+        self.settings["engine"] = value
+        if value == "hybrid":
+            self.threshold_box.grid()
+        else:
+            self.threshold_box.grid_remove()
 
-        self.voucher_card = FolderInputCard(input_group, "凭证文件夹", "📁")
-        self.voucher_card.pack(fill="x", pady=(0, 15))
+    def _on_conf_change(self, value):
+        self.settings["confidence_threshold"] = value
+        self.conf_value_label.configure(text=f"OCR 复核阈值   {value:.2f}")
 
-        self.reference_card = FolderInputCard(input_group, "参照资料文件夹", "📂")
-        self.reference_card.pack(fill="x", pady=(0, 15))
+    def _create_left_panel(self, left):
+        self.voucher_card = FolderInputCard(left, "待核凭证", "选择存放凭证 PDF 的文件夹")
+        self.reference_card = FolderInputCard(left, "参照资料", "选择原凭证、发票等资料的文件夹")
+        self.output_card = FolderInputCard(left, "输出位置", "留空时在桌面新建结果目录")
+        self.cards = (self.voucher_card, self.reference_card, self.output_card)
+        for card in self.cards:
+            card.pack(fill="x", pady=(0, 12))
 
-        self.output_card = FolderInputCard(input_group, "输出文件夹", "📤")
-        self.output_card.pack(fill="x", pady=(0, 15))
+        actions = ctk.CTkFrame(left, fg_color="transparent")
+        actions.pack(side="bottom", fill="x")
+        actions.columnconfigure((0, 1), weight=1)
+        self.start_btn = ctk.CTkButton(
+            actions, text="开始核查", font=ctk.CTkFont(size=16, weight="bold"),
+            height=46, fg_color=Theme.PRIMARY, hover_color=Theme.HOVER,
+            text_color=Theme.WHITE, command=self._start_processing
+        )
+        self.start_btn.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 10))
+        self.fresh_btn = ctk.CTkButton(
+            actions, text="重新核查全部", height=46, fg_color=Theme.PALE,
+            text_color=Theme.HOVER, hover_color="#CBE7E1",
+            command=lambda: self._start_processing(restart=True)
+        )
+        self.stop_btn = ctk.CTkButton(
+            actions, text="停止", height=36, fg_color="#FCEBE6",
+            text_color=Theme.ALERT, hover_color="#FBD7CD",
+            state="disabled", command=self._stop_processing
+        )
+        self.stop_btn.grid(row=1, column=0, sticky="ew", padx=(0, 6))
+        self.open_btn = ctk.CTkButton(
+            actions, text="打开输出目录", height=36, fg_color=Theme.WHITE, border_width=1,
+            border_color=Theme.BORDER, text_color=Theme.TEXT, hover_color=Theme.PALE,
+            state="disabled", command=self._open_output_folder
+        )
+        self.open_btn.grid(row=1, column=1, sticky="ew", padx=(6, 0))
 
-        # 2. 进度条 (醒目)
-        progress_card = Card(self.left_panel)
-        progress_card.pack(fill="x", pady=(0, 20))
-        
-        # 进度头
-        p_head = ctk.CTkFrame(progress_card, fg_color="transparent")
-        p_head.pack(fill="x", padx=20, pady=(15, 5))
-        self.current_file_label = ctk.CTkLabel(p_head, text="准备就绪", text_color=Theme.TEXT_DARK, font=ctk.CTkFont(size=13))
-        self.current_file_label.pack(side="left")
-        self.progress_text = ctk.CTkLabel(p_head, text="0%", text_color=Theme.TEXT_ACCENT, font=ctk.CTkFont(size=14, weight="bold"))
-        self.progress_text.pack(side="right") # 确保这个变量名在update时能找到
-
+        progress = ctk.CTkFrame(left, fg_color=Theme.WHITE, corner_radius=10)
+        progress.pack(fill="x")
+        progress.columnconfigure(0, weight=1)
+        self.current_file_label = ctk.CTkLabel(
+            progress, text="等待选择资料", anchor="w", text_color=Theme.TEXT, width=1
+        )
+        self.current_file_label.grid(row=0, column=0, sticky="ew", padx=16, pady=(10, 5))
+        self.progress_text = ctk.CTkLabel(
+            progress, text="0%", font=ctk.CTkFont(size=14, weight="bold"), text_color=Theme.PRIMARY
+        )
+        self.progress_text.grid(row=0, column=1, padx=(0, 16), pady=(10, 5))
         self.progress_bar = ctk.CTkProgressBar(
-            progress_card, height=16, corner_radius=8,
-            progress_color=Theme.PRIMARY, fg_color="#F3F4F6"
+            progress, height=9, progress_color=Theme.PRIMARY, fg_color="#E3EAEE"
         )
-        self.progress_bar.pack(fill="x", padx=20, pady=(0, 20))
+        self.progress_bar.grid(row=1, column=0, columnspan=2, sticky="ew", padx=16, pady=(0, 16))
         self.progress_bar.set(0)
 
-        # 3. 核心操作按钮 (底部)
-        action_frame = ctk.CTkFrame(self.left_panel, fg_color="transparent")
-        action_frame.pack(fill="x", pady=(10, 0))
-
-        self.start_btn = ctk.CTkButton(
-            action_frame,
-            text="▶ 开始处理",
-            height=56,
-            corner_radius=Theme.RADIUS,
-            font=ctk.CTkFont(size=18, weight="bold"),
-            fg_color=Theme.PRIMARY, hover_color=Theme.PRIMARY_HOVER,
-            text_color=Theme.TEXT_ON_PRIMARY,
-            command=self._start_processing
+    def _create_right_panel(self, right):
+        actions = ctk.CTkFrame(right, fg_color="transparent")
+        actions.pack(side="bottom", fill="x", pady=(14, 0))
+        self.review_btn = ctk.CTkButton(
+            actions, text="复核原件", state="disabled", fg_color=Theme.BORDER,
+            text_color_disabled=Theme.MUTED,
+            hover_color=Theme.HOVER, text_color=Theme.WHITE, height=44,
+            font=ctk.CTkFont(size=16, weight="bold"), command=self._review_current
         )
-        self.start_btn.pack(fill="x", pady=(0, 10))
-
-        # 辅助按钮行
-        sub_actioms = ctk.CTkFrame(action_frame, fg_color="transparent")
-        sub_actioms.pack(fill="x")
-
-        self.stop_btn = ctk.CTkButton(
-            sub_actioms, text="⏹ 停止",
-            fg_color="#FEE2E2", text_color=Theme.DANGER, hover_color="#FECACA", # 浅红背景
-            width=100, height=40,
-            command=self._stop_processing, state="disabled"
+        self.review_btn.pack(side="left", fill="x", expand=True, padx=(0, 12))
+        self.history_btn = ctk.CTkButton(
+            actions, text="打开已有报告", height=44, fg_color=Theme.WHITE,
+            border_width=1, border_color=Theme.BORDER, text_color=Theme.TEXT,
+            hover_color=Theme.PALE, command=self._review_existing
         )
-        self.stop_btn.pack(side="left", expand=True, fill="x", padx=(0, 10))
-
-        self.open_btn = ctk.CTkButton(
-            sub_actioms, text="📂 打开输出",
-            fg_color="transparent", border_width=1, border_color=Theme.BORDER,
-            text_color=Theme.TEXT_SIDEBAR, hover_color="#F3F4F6",
-            width=100, height=40,
-            command=self._open_output_folder
-        )
-        self.open_btn.pack(side="left", expand=True, fill="x")
-
-    def _create_right_panel(self):
-        """右侧：反馈与日志"""
-        # 使用Tabview来组织信息
+        self.history_btn.pack(side="right")
         self.tab_view = ctk.CTkTabview(
-            self.right_panel,
-            corner_radius=Theme.RADIUS,
-            fg_color=Theme.BG_CARD,
-            segmented_button_fg_color="#F3F4F6",
-            segmented_button_selected_color=Theme.PRIMARY,
-            segmented_button_selected_hover_color=Theme.PRIMARY_HOVER,
-            segmented_button_unselected_color="#F3F4F6",
-            segmented_button_unselected_hover_color="#E5E7EB",
-            text_color=Theme.TEXT_DARK
+            right, corner_radius=10, fg_color=Theme.WHITE, segmented_button_fg_color=Theme.BG,
+            segmented_button_selected_color="#BDE7DF", segmented_button_selected_hover_color=Theme.PALE,
+            segmented_button_unselected_color=Theme.WHITE, segmented_button_unselected_hover_color=Theme.BG,
+            text_color=Theme.TEXT
         )
         self.tab_view.pack(fill="both", expand=True)
-
-        self.tab_view.add("📜 运行日志")
-        self.tab_view.add("📊 统计数据")
-
-        # === 日志 Tab ===
-        # 工具栏
-        log_tools = ctk.CTkFrame(self.tab_view.tab("📜 运行日志"), fg_color="transparent")
-        log_tools.pack(fill="x", pady=(0, 10))
-
-        ctk.CTkButton(log_tools, text="清空日志", height=28, width=80,
-                     fg_color="transparent", border_width=1, border_color=Theme.BORDER, text_color=Theme.TEXT_MUTED,
-                     command=self._clear_log).pack(side="right")
-
-        self.log_textbox = ctk.CTkTextbox(
-            self.tab_view.tab("📜 运行日志"),
-            corner_radius=Theme.RADIUS_SM,
-            fg_color="#F9FAFB",
-            text_color=Theme.TEXT_DARK,
-            font=ctk.CTkFont(family="Consolas", size=12),
-            activate_scrollbars=True
+        self.tab_view.add(STATS_TAB)
+        self.tab_view.add(LOG_TAB)
+        stats = self.tab_view.tab(STATS_TAB)
+        self.summary = ctk.CTkLabel(
+            stats, text="准备核查", font=ctk.CTkFont(size=20, weight="bold"),
+            text_color=Theme.TEXT, anchor="w"
         )
-        self.log_textbox.pack(fill="both", expand=True)
-
-        # === 统计 Tab ===
-        stats_frame = self.tab_view.tab("📊 统计数据")
-
-        # 统计卡片 Grid
+        self.summary.pack(fill="x", padx=18, pady=(15, 4))
+        self.hint = ctk.CTkLabel(
+            stats, text="先选择两类资料。系统将为每组凭证查找候选原件并核对金额。",
+            wraplength=450, anchor="w", justify="left", text_color=Theme.MUTED
+        )
+        self.hint.pack(fill="x", padx=18, pady=(0, 8))
         self.stat_cards = {}
-        grid_frame = ctk.CTkFrame(stats_frame, fg_color="transparent")
-        grid_frame.pack(fill="x", pady=20)
-
-        stats_config = [
-            ("total_files", "📁 总文件", "0", Theme.TEXT_ACCENT),
-            ("processed", "✅ 已处理", "0", Theme.SUCCESS),
-            ("pages", "📄 总页数", "0", "#5B5EA6"),
-            ("avg_time", "⏱️ 平均耗时", "--", "#E9BB1D"),
-        ]
-        
-        for i, (key, title, val, col) in enumerate(stats_config):
-            card = ctk.CTkFrame(grid_frame, fg_color="#F3F4F6", corner_radius=Theme.RADIUS)
-            card.grid(row=i//2, column=i%2, padx=10, pady=10, sticky="ew")
-            grid_frame.columnconfigure(i%2, weight=1)
-
-            ctk.CTkLabel(card, text=title, font=ctk.CTkFont(size=12), text_color=Theme.TEXT_MUTED).pack(pady=(15, 5))
-            lbl = ctk.CTkLabel(card, text=val, font=ctk.CTkFont(size=24, weight="bold"), text_color=col)
-            lbl.pack(pady=(0, 15))
-            self.stat_cards[key] = lbl
-
-        # 引擎统计
-        eng_frame = ctk.CTkFrame(stats_frame, fg_color="transparent")
-        eng_frame.pack(fill="x", pady=20, padx=10)
-
-        ctk.CTkLabel(eng_frame, text="引擎调用分布", font=ctk.CTkFont(size=14, weight="bold"), text_color=Theme.TEXT_DARK).pack(anchor="w", pady=(0,10))
-
-        self.rapid_label = ctk.CTkLabel(eng_frame, text="RapidOCR: 0", text_color=Theme.TEXT_MUTED, anchor="w")
-        self.rapid_label.pack(fill="x")
-        self.rapid_bar = ctk.CTkProgressBar(eng_frame, height=8, progress_color="#3B82F6", fg_color="#E5E7EB")
-        self.rapid_bar.pack(fill="x", pady=(5, 15))
-        self.rapid_bar.set(0)
-        
-        self.deepseek_label = ctk.CTkLabel(eng_frame, text="DeepSeek: 0", text_color=Theme.TEXT_MUTED, anchor="w")
-        self.deepseek_label.pack(fill="x")
-        self.deepseek_bar = ctk.CTkProgressBar(eng_frame, height=8, progress_color="#8B5CF6", fg_color="#E5E7EB")
-        self.deepseek_bar.pack(fill="x", pady=(5, 0))
-        self.deepseek_bar.set(0)
-
-# 保留辅助方法（事件处理等），并适配新布局
-    def _create_sidebar(self): pass # 废弃
-    def _create_sidebar_section(self, t): pass # 废弃
-    def _create_main_content(self): pass # 废弃
-    def _create_task_tab(self): pass # 废弃
-    def _create_log_tab(self): pass # 废弃
-    def _create_stats_tab(self): pass # 废弃
-    def _on_tab_change(self, value): pass # 废弃，现在使用Tabview自动管理
-
-    # ============ 事件处理 ============
-    
-    def _on_engine_change(self, value):
-        self.settings['engine'] = value
-        self._log(f"OCR引擎切换为: {value}")
-    
-    def _on_conf_change(self, value):
-        self.settings['confidence_threshold'] = value
-        self.conf_value_label.configure(text=f"{value:.2f}")
-    
-    def _show_about(self):
-        messagebox.showinfo(
-            "关于 PDF OCR Pro",
-            "📄 PDF OCR Pro v3.0\n\n"
-            "智能文档识别系统\n\n"
-            "• 混合OCR引擎 (Paddle + DeepSeek)\n"
-            "• 智能置信度切换\n"
-            "• 批量PDF处理\n"
-            "• 文档分类匹配\n\n"
-            "© 2026"
+        self._metric_row(stats, [
+            ("total_files", "发现文件", Theme.TEXT),
+            ("successful_files", "成功文件", Theme.PRIMARY),
+            ("failed_files", "失败文件", Theme.ALERT)
+        ])
+        self.groups_label = ctk.CTkLabel(
+            stats, text="凭证组", font=ctk.CTkFont(size=15, weight="bold"), text_color=Theme.TEXT
         )
-    
-    def _clear_log(self):
-        if USE_CUSTOM_TK:
-            self.log_textbox.delete("1.0", "end")
-    
-    def _export_log(self):
-        filepath = filedialog.asksaveasfilename(
-            defaultextension=".txt",
-            filetypes=[("文本文件", "*.txt")]
+        self.groups_label.pack(anchor="w", padx=18, pady=(16, 5))
+        self._metric_row(stats, [
+            ("conflicts", "差异或冲突", Theme.ALERT),
+            ("pending", "待复核", Theme.CAUTION),
+            ("unmatched", "未找到", Theme.MUTED),
+            ("matched", "金额一致", Theme.PRIMARY)
+        ])
+        ctk.CTkLabel(
+            stats, text="金额一致仅表示提取到的金额相符，仍须人工确认原件与交易关系。",
+            text_color=Theme.MUTED, wraplength=450, justify="left"
+        ).pack(anchor="w", padx=18, pady=(12, 0))
+        self.detail = ctk.CTkLabel(
+            stats, text="", text_color=Theme.MUTED, anchor="w", wraplength=450, justify="left"
         )
-        if filepath:
-            content = self.log_textbox.get("1.0", "end")
-            with open(filepath, 'w', encoding='utf-8') as f:
-                f.write(content)
-            messagebox.showinfo("成功", f"日志已导出到:\n{filepath}")
-    
+        self.detail.pack(fill="x", padx=18, pady=(5, 0))
+        self.log_textbox = ctk.CTkTextbox(
+            self.tab_view.tab(LOG_TAB), fg_color=Theme.BG, wrap="word", state="disabled",
+            text_color=Theme.TEXT, font=ctk.CTkFont(size=13)
+        )
+        self.log_textbox.pack(fill="both", expand=True, padx=10, pady=12)
+
+    def _metric_row(self, parent, metrics):
+        row = ctk.CTkFrame(parent, fg_color="transparent")
+        row.pack(fill="x", padx=12)
+        for i, (key, title, color) in enumerate(metrics):
+            row.columnconfigure(i, weight=1, uniform="stat")
+            card = ctk.CTkFrame(row, fg_color=Theme.BG, corner_radius=8)
+            card.grid(row=0, column=i, padx=5, sticky="ew")
+            ctk.CTkLabel(card, text=title, text_color=Theme.MUTED).pack(pady=(9, 0))
+            label = ctk.CTkLabel(
+                card, text="—", text_color=color, font=ctk.CTkFont(size=24, weight="bold")
+            )
+            label.pack(pady=(0, 12))
+            self.stat_cards[key] = label
+
     def _log(self, message):
-        timestamp = datetime.now().strftime("%H:%M:%S")
-        log_msg = f"[{timestamp}] {message}\n"
-        if USE_CUSTOM_TK:
-            self.log_textbox.insert("end", log_msg)
-            self.log_textbox.see("end")
-    
-    def _check_queue(self):
-        try:
-            while True:
-                msg = self.msg_queue.get_nowait()
-                self._handle_message(msg)
-        except queue.Empty:
-            pass
-        self.root.after(100, self._check_queue)
-    
-    def _handle_message(self, msg):
-        msg_type = msg.get('type')
-        
-        if msg_type == 'log':
-            self._log(msg['text'])
-        elif msg_type == 'progress':
-            value = msg['value'] / 100
-            self.progress_bar.set(value)
-            self.progress_text.configure(text=f"{msg['value']:.1f}%")
-        elif msg_type == 'file':
-            self.current_file_label.configure(text=f"处理: {msg['text']}")
-        elif msg_type == 'done':
-            self._processing_done(msg.get('success', True), msg.get('stats'))
-    
-    def _start_processing(self):
-        voucher = self.voucher_card.get_path()
-        reference = self.reference_card.get_path()
-        output = self.output_card.get_path()
-        
-        if not voucher or not os.path.isdir(voucher):
-            messagebox.showerror("错误", "请选择有效的凭证文件夹")
+        self.log_textbox.configure(state="normal")
+        self.log_textbox.insert("end", f"[{datetime.now():%H:%M:%S}] {message}\n")
+        self.log_textbox.see("end")
+        self.log_textbox.configure(state="disabled")
+
+    def _set_busy(self, busy):
+        self.is_running = busy
+        state = "disabled" if busy else "normal"
+        for widget in (self.start_btn, self.engine_menu, self.dpi_menu, self.conf_slider,
+                       self.history_btn):
+            widget.configure(state=state)
+        for card in self.cards:
+            card.entry.configure(state=state)
+            card.browse_btn.configure(state=state)
+        self.stop_btn.configure(state="normal" if busy else "disabled")
+
+    def _start_processing(self, restart=False):
+        if self.is_running or not self._close_review():
             return
-        
-        if not reference or not os.path.isdir(reference):
-            messagebox.showerror("错误", "请选择有效的参照资料文件夹")
-            return
-        
+        voucher, reference, output = [card.get_path() for card in self.cards]
+        for path, name in ((voucher, "待核凭证"), (reference, "参照资料")):
+            if not os.path.isdir(path):
+                messagebox.showerror("无法开始核查", f"请选择有效的{name}文件夹。", parent=self.root)
+                return
         if not output:
-            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-            output = str(Path.home() / "Desktop" / f"OCR_结果_{timestamp}")
+            output = str(Path.home() / "Desktop" / f"OCR_结果_{datetime.now():%Y%m%d_%H%M%S}")
             self.output_card.set_path(output)
-        
-        # 更新UI状态
-        self.is_running = True
-        self.start_time = time.time()
-        self.start_btn.configure(state="disabled")
-        self.stop_btn.configure(state="normal")
-        self.progress_bar.set(0)
-        
-        # 打开输出按钮保持弱化
-        self.open_btn.configure(fg_color=Theme.SECONDARY)
-        
-        self._log("=" * 50)
-        self._log(f"开始处理...")
-        self._log(f"引擎: {self.settings['engine']} | DPI: {self.dpi_var.get()}")
-        
-        # 启动处理线程
-        thread = threading.Thread(
-            target=self._run_processing,
-            args=(voucher, reference, output),
-            daemon=True
-        )
-        thread.start()
-    
-    def _run_processing(self, voucher, reference, output):
+
+        self.last_stats = {}
+        if restart:
+            self._retry_cache = {}
+        self.fresh_btn.grid_forget()
+        self.start_btn.grid_configure(columnspan=2, padx=0)
+        self.start_btn.configure(text="正在核查")
+        self.cancel_event.clear()
+        self.start_time = time.monotonic()
+        self._set_busy(True)
+        self.review_btn.configure(state="disabled", fg_color=Theme.BORDER)
+        self.open_btn.configure(state="disabled")
+        self.progress_bar.configure(progress_color=Theme.PRIMARY)
+        self._set_progress(0)
+        self.current_file_label.configure(text="清点文件…")
+        self.summary.configure(text="正在核查", text_color=Theme.TEXT)
+        self.hint.configure(text="文件处理结束后可查看凭证组统计。详细进度见运行日志。")
+        self.tab_view.set(STATS_TAB)
+        self._update_stats_tab({})
+        # Tk 变量只在主线程访问；子线程通过消息队列传回数据。
+        options = dict(self.settings, dpi=int(self.dpi_var.get()), retry_cache=self._retry_cache)
+        self._log(f"开始核查   引擎 {options['engine']}   DPI {options['dpi']}")
+        threading.Thread(
+            target=self._run_processing, args=(voucher, reference, output, options), daemon=True
+        ).start()
+
+    def _run_processing(self, voucher, reference, output, options):
+        def callback(msg_type, **data):
+            if self.cancel_event.is_set():
+                raise InterruptedError("用户取消")
+            self.msg_queue.put({"type": msg_type, **data})
+
         try:
             from run_ocr import run_ocr_pipeline_with_callback
-            
-            def callback(msg_type, **kwargs):
-                if not self.is_running:
-                    raise InterruptedError("用户取消")
-                self.msg_queue.put({'type': msg_type, **kwargs})
-            
-            stats = run_ocr_pipeline_with_callback(
-                voucher, reference, output,
-                callback,
-                engine=self.settings['engine'],
-                dpi=int(self.dpi_var.get()),
-                confidence_threshold=self.settings['confidence_threshold']
-            )
-            
-            self.msg_queue.put({'type': 'done', 'success': True, 'stats': stats})
-            
+
+            stats = run_ocr_pipeline_with_callback(voucher, reference, output, callback, **options)
         except InterruptedError:
-            self.msg_queue.put({'type': 'log', 'text': '处理已取消'})
-            self.msg_queue.put({'type': 'done', 'success': False})
-        except Exception as e:
-            self.msg_queue.put({'type': 'log', 'text': f'错误: {e}'})
-            self.msg_queue.put({'type': 'done', 'success': False})
-    
+            stats = {"status": "cancelled"}
+        except Exception as exc:
+            logger.exception("凭证核查失败")
+            stats = {"status": "failed", "errors": [str(exc)]}
+        self.msg_queue.put({"type": "done", "stats": stats})
+
     def _stop_processing(self):
-        self.is_running = False
-        self._log("正在停止...")
-    
-    def _processing_done(self, success, stats=None):
-        self.is_running = False
-        self.start_btn.configure(state="normal")
-        self.stop_btn.configure(state="disabled")
-        
-        elapsed = time.time() - self.start_time if self.start_time else 0
-        
-        if success and stats:
-            self.progress_bar.set(1)
-            self.progress_text.configure(text="100%")
-            self.current_file_label.configure(text="✅ 处理完成!")
-            
-            # 打开输出按钮高亮
-            self.open_btn.configure(fg_color=Theme.SUCCESS, hover_color=Theme.SUCCESS_HOVER)
-            
-            self._log("=" * 50)
-            self._log(f"处理完成! 总耗时: {elapsed/60:.1f}分钟")
-            
-            # 更新统计Tab
-            self._update_stats_tab(stats, elapsed)
-            
-            # 显示详细统计
-            total_files = stats.get('voucher_files', 0) + stats.get('reference_files', 0)
-            matched = stats.get('matched', 0)
-            partial = stats.get('partial', 0)
-            unmatched = stats.get('unmatched', 0)
-            
-            messagebox.showinfo("完成", 
-                f"处理完成!\n\n"
-                f"耗时: {elapsed/60:.1f}分钟\n"
-                f"凭证文件: {stats.get('voucher_files', 0)}\n"
-                f"参照文件: {stats.get('reference_files', 0)}\n\n"
-                f"匹配结果:\n"
-                f"  ✅ 匹配: {matched}\n"
-                f"  🔶 部分匹配: {partial}\n"
-                f"  ❌ 未匹配: {unmatched}"
-            )
-        else:
-            self.current_file_label.configure(text="已停止")
-    
-    def _update_stats_tab(self, stats, elapsed):
-        """更新统计Tab的数据"""
-        if not USE_CUSTOM_TK:
+        if self.is_running:
+            self.cancel_event.set()
+            self.stop_btn.configure(state="disabled")
+            self.current_file_label.configure(text="等待当前操作结束…")
+            self._log("已请求停止，等待当前操作结束。")
+
+    def _close(self):
+        if not self._close_review():
             return
-        
-        total_files = stats.get('voucher_files', 0) + stats.get('reference_files', 0)
-        total_pages = stats.get('voucher_pages', 0) + stats.get('reference_pages', 0)
-        matched = stats.get('matched', 0)
-        
-        # 更新统计卡片
-        if hasattr(self, 'stat_cards'):
-            if 'total_files' in self.stat_cards:
-                self.stat_cards['total_files'].configure(text=str(total_files))
-            if 'processed' in self.stat_cards:
-                self.stat_cards['processed'].configure(text=str(matched))
-            if 'pages' in self.stat_cards:
-                self.stat_cards['pages'].configure(text=str(total_pages))
-            if 'avg_time' in self.stat_cards:
-                avg = elapsed / total_files if total_files > 0 else 0
-                self.stat_cards['avg_time'].configure(text=f"{avg:.1f}s")
-        
-        # 更新引擎统计（如果有混合引擎统计数据）
-        rapid_calls = stats.get('rapid_calls', 0)
-        deepseek_calls = stats.get('deepseek_calls', 0)
-        total_ocr = rapid_calls + deepseek_calls
-        
-        if total_ocr > 0 and hasattr(self, 'rapid_label'):
-            rapid_pct = rapid_calls / total_ocr
-            self.rapid_label.configure(text=f"RapidOCR: {rapid_calls}次 ({rapid_pct:.0%})")
-            self.rapid_bar.set(rapid_pct)
-            
-            deepseek_pct = deepseek_calls / total_ocr
-            self.deepseek_label.configure(text=f"DeepSeek: {deepseek_calls}次 ({deepseek_pct:.0%})")
-            self.deepseek_bar.set(deepseek_pct)
-    
-    def _open_output_folder(self):
-        folder = self.output_card.get_path()
-        if folder and os.path.isdir(folder):
-            os.startfile(folder)
+        if self.is_running and not self.cancel_event.is_set() and not messagebox.askyesno(
+            "停止并退出", "正在处理文件。是否停止任务并在当前操作结束后退出？", parent=self.root
+        ):
+            return
+        if self.is_running:
+            self.closing = True
+            self._stop_processing()
         else:
-            messagebox.showwarning("提示", "输出文件夹不存在")
-    
+            self.root.destroy()
+
+    def _check_queue(self):
+        # 限制每轮处理量，以免大量日志挤占停止按钮的响应时间。
+        for _ in range(100):
+            try:
+                msg = self.msg_queue.get_nowait()
+            except queue.Empty:
+                break
+            if msg["type"] == "done" and self.closing:
+                self.root.destroy()
+                return
+            self._handle_message(msg)
+        self.root.after(100, self._check_queue)
+
+    def _handle_message(self, msg):
+        kind = msg["type"]
+        if kind == "done":
+            stats = msg["stats"] or {}
+            if self.cancel_event.is_set():
+                stats = {"status": "cancelled"}
+            self._processing_done(stats)
+        elif kind == "log":
+            self._log(msg["text"])
+        elif not self.cancel_event.is_set():
+            if kind == "inventory":
+                self._update_stats_tab(msg)
+            elif kind == "progress":
+                self._set_progress(min(99, msg["value"]))
+            elif kind in ("file", "status"):
+                self.current_file_label.configure(text=msg["text"])
+
+    def _set_progress(self, percent):
+        self.progress_bar.set(percent / 100)
+        self.progress_text.configure(text=f"{int(percent)}%")
+
+    def _update_stats_tab(self, stats):
+        for key, card in (("voucher_files", self.voucher_card), ("reference_files", self.reference_card)):
+            card.count.configure(text=f"{stats[key]} 份" if key in stats else "")
+        numbers = dict(stats)
+        if "voucher_files" in stats and "reference_files" in stats:
+            numbers["total_files"] = stats["voucher_files"] + stats["reference_files"]
+        for key, label in self.stat_cards.items():
+            label.configure(text=str(numbers.get(key, "—")))
+        self.groups_label.configure(text=f"凭证组   /   {stats.get('total_groups', '—')} 组")
+        self.detail.configure(text="")
+
+    def _processing_done(self, stats):
+        self._set_busy(False)
+        self.last_stats = stats
+        status = batch_status(stats)
+        if status == "partial":
+            self.start_btn.configure(text="重试失败文件")
+            self.start_btn.grid_configure(columnspan=1, padx=(0, 6))
+            self.fresh_btn.grid(row=0, column=1, sticky="ew", padx=(6, 0), pady=(0, 10))
+            self._log("重试将复用未变化文件的成功识别结果，重新比对并生成新报告。人工意见仅保留在原报告中。")
+        else:
+            self._retry_cache = {}
+            self.start_btn.configure(text="开始核查")
+        self._update_stats_tab(stats)
+        self.tab_view.set(STATS_TAB)
+        elapsed = time.monotonic() - self.start_time
+        total = stats.get("voucher_files", 0) + stats.get("reference_files", 0)
+        successful = stats.get("successful_files", 0)
+        can_review = bool(stats.get("report_path") and stats.get("total_groups"))
+        can_review = can_review and status in ("success", "partial")
+        if can_review:
+            self.review_btn.configure(state="normal", fg_color=Theme.PRIMARY)
+        if stats.get("output_folder") and (stats.get("report_path") or successful):
+            self.open_btn.configure(state="normal")
+
+        if status == "success":
+            title, color = "文件处理完成", Theme.PRIMARY
+            hint = "请打开原件，优先核查差异、冲突与未找到参照资料的凭证组。"
+            self._set_progress(100)
+        else:
+            title, hint = {
+                "partial": ("部分文件处理失败", "本批资料不完整。修复后可重试，人工意见仅保留在原报告中。"),
+                "no_files": ("未找到可用的 PDF", "请检查待核凭证与参照资料文件夹。"),
+                "cancelled": ("任务已停止", "本批核查未完成，请勿使用未完成的输出。"),
+                "failed": ("核查失败", "请查看运行日志并修复错误后重试。")
+            }[status]
+            color = Theme.CAUTION if status in ("partial", "cancelled") else Theme.ALERT
+            self.progress_bar.configure(progress_color=color)
+            self._set_progress(100 * successful / total if 0 < successful < total else 0)
+        self.summary.configure(text=title, text_color=color)
+        self.current_file_label.configure(text=title)
+        self.hint.configure(text=hint)
+        detail = f"耗时 {elapsed:.1f} 秒"
+        if stats.get("report_path"):
+            path = Path(stats["report_path"])
+            detail += f"    ·    {stats.get('voucher_pages', 0)} 页凭证    ·    {stats.get('reference_pages', 0)} 页参照资料"
+            detail += f"\n本批报告   {path.parent.name} / {path.name}"
+        self.detail.configure(text=detail)
+        self._log(f"{title}   耗时 {elapsed:.1f} 秒")
+        if status not in ("success", "cancelled"):
+            errors = stats.get("errors") or []
+            for error in errors:
+                self._log(error)
+            counts = f"成功 {successful} 份，失败 {stats.get('failed_files', 0)} 份。\n" if total else ""
+            reason = f"\n\n{errors[0][:250]}" if errors else ""
+            alert = messagebox.showwarning if status in ("partial", "no_files") else messagebox.showerror
+            alert(title, counts + hint + reason, parent=self.root)
+
+    def _review_current(self):
+        self._open_review(self.last_stats["report_path"])
+
+    def _close_review(self):
+        # 父窗口销毁时 Tk 不会主动询问子窗口是否保存草稿。
+        if self.review_window is not None and self.review_window.winfo_exists():
+            self.review_window.close()
+            if self.review_window.winfo_exists():
+                return False
+        self.review_window = None
+        return True
+
+    def _review_existing(self):
+        path = filedialog.askopenfilename(
+            title="选择核查报告", filetypes=[("Excel 报告", "*.xlsx")], parent=self.root
+        )
+        if path:
+            self._open_review(path)
+
+    def _open_review(self, path):
+        if not self._close_review():
+            return
+        try:
+            from review_window import open_review
+
+            self.review_window = open_review(self.root, path)
+        except Exception as exc:
+            messagebox.showerror("无法打开报告", str(exc), parent=self.root)
+
+    def _open_output_folder(self):
+        folder = self.last_stats["output_folder"]
+        try:
+            if not os.path.isdir(folder):
+                raise FileNotFoundError(f"输出目录不存在：{folder}")
+            if os.name == "nt":
+                os.startfile(folder)
+            else:
+                subprocess.Popen(["open" if sys.platform == "darwin" else "xdg-open", folder])
+        except OSError as exc:
+            messagebox.showerror("无法打开输出目录", str(exc), parent=self.root)
+
     def run(self):
         self.root.mainloop()
 
 
-def main():
-    app = ModernOCRApp()
-    app.run()
-
-
 if __name__ == "__main__":
-    main()
+    ModernOCRApp().run()

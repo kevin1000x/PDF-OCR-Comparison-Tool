@@ -227,7 +227,7 @@ class HybridOCREngine:
         """使用DeepSeek-OCR2识别页面"""
         self.stats['deepseek_calls'] += 1
         result = self.deepseek_engine.recognize_pdf_page(page_image, page_num)
-        result.avg_confidence = 1.0
+        result.avg_confidence = None  # DeepSeek 没有提供逐行置信度
         result.engine_used = 'deepseek'
         return result
     

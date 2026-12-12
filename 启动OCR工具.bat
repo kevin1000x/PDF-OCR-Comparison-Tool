@@ -1,13 +1,9 @@
 @echo off
-:: PDF OCR工具启动脚本
-:: 双击此文件启动GUI界面
-
+setlocal
 cd /d "%~dp0"
-
-:: 激活conda环境
-call C:\Users\Kevin\anaconda3\Scripts\activate.bat deepseek-ocr2
-
-:: 运行GUI
-python ocr_gui.py
-
-pause
+if exist ".venv\Scripts\python.exe" (
+    ".venv\Scripts\python.exe" ocr_gui_modern.py
+) else (
+    python ocr_gui_modern.py
+)
+if errorlevel 1 pause

@@ -64,6 +64,7 @@ class VoucherGroup:
     file_path: str = ""
     voucher_page_num: int = 0
     _combined_text: str = field(default="", repr=False)
+    header_detected: bool = True
     
     def __post_init__(self):
         if self.voucher_page:
@@ -241,13 +242,10 @@ class VoucherGrouper:
                 if current_group:
                     groups.append(current_group)
                 
-                # 如果之前有孤立页面，创建一个特殊组
-                if orphan_pages:
-                    # 将孤立页面作为"无凭证"组的附件
-                    logger.warning(f"Found {len(orphan_pages)} orphan pages before first voucher")
-                    # 可以选择忽略或创建特殊组，这里选择忽略
-                    orphan_pages = []
-                
+                # 封面、单独票据或未识别的凭证不能从底稿中消失。
+                groups.extend(VoucherGroup(p, header_detected=False) for p in orphan_pages)
+                orphan_pages.clear()
+
                 # 创建新组
                 current_group = VoucherGroup(voucher_page=page)
                 
@@ -265,16 +263,7 @@ class VoucherGrouper:
         if current_group:
             groups.append(current_group)
         
-        # 处理完全没有凭证的文件（将所有页面作为一个组）
-        if not groups and orphan_pages:
-            logger.warning(f"No voucher found in file, treating all pages as one group")
-            # 使用第一页作为"凭证页"
-            first_page = orphan_pages[0]
-            groups.append(VoucherGroup(
-                voucher_page=first_page,
-                attachment_pages=orphan_pages[1:]
-            ))
-        
+        groups.extend(VoucherGroup(p, header_detected=False) for p in orphan_pages)
         return groups
     
     def get_summary(self, groups: List[VoucherGroup]) -> dict:
